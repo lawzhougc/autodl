@@ -2026,7 +2026,7 @@ function renderSearchResults(q, d){
           </div>
           <b class="search-item-title" title="${esc(d.best)}">${esc(d.best)}</b>
         </div>
-        <button class="mini" style="flex-shrink:0" onclick="downloadBest('${esc(q)}')">⬇ 立即下载推荐</button>
+        <button class="mini" style="flex-shrink:0" onclick="downloadBest('${esc(q)}', event)">⬇ 立即下载推荐</button>
       </div>
     `;
   }
@@ -2040,7 +2040,7 @@ function renderSearchResults(q, d){
           <div class="dim" style="font-size:11.5px;color:var(--bad);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">已自动列出 ${lo1080.length} 条优质 1080p 备选，可直接降级或继续追踪</div>
         </div>
         <div style="display:flex;gap:6px;flex-shrink:0">
-          <button class="mini" style="background:var(--warn)" onclick="download1080('${esc(q)}')">⬇ 降级下载 1080p</button>
+          <button class="mini" style="background:var(--warn)" onclick="download1080('${esc(q)}', event)">⬇ 降级下载 1080p</button>
           <button class="mini ghost" onclick="wishTrack4K('${esc(q)}')">⏳ 保持追踪4K</button>
         </div>
       </div>
@@ -2065,7 +2065,7 @@ function renderSearchResults(q, d){
             <b class="search-item-title" title="${esc(r.title)}">${esc(r.title)}</b>
             <span class="dim" style="font-size:11.5px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${r.seeders}做种 · ${r.size_gb}GB · ${r.idx}${langs}</span>
           </div>
-          <button class="mini" style="flex-shrink:0" onclick="downloadItem('${esc(q)}','4k',${idx})">⬇ 下载</button>
+          <button class="mini" style="flex-shrink:0" onclick="downloadItem('${esc(q)}','4k',${idx}, event)">⬇ 下载</button>
         </div>
       `;
     });
@@ -2088,7 +2088,7 @@ function renderSearchResults(q, d){
             <b class="search-item-title" title="${esc(r.title)}">${esc(r.title)}</b>
             <span class="dim" style="font-size:11.5px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">1080p · ${r.seeders}做种 · ${r.size_gb}GB · ${r.idx}</span>
           </div>
-          <button class="mini ghost" style="flex-shrink:0" onclick="downloadItem('${esc(q)}','1080',${idx})">⬇ 降级下载</button>
+          <button class="mini ghost" style="flex-shrink:0" onclick="downloadItem('${esc(q)}','1080',${idx}, event)">⬇ 降级下载</button>
         </div>
       `;
     });
@@ -2167,16 +2167,63 @@ async function doSearch(){
   }catch(e){box.innerHTML='<div class="dim">提交搜索失败: '+esc(e)+'</div>'}
 }
 function esc(s){return (s||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;').replace(/</g,'&lt;')}
-function download(q){jpost('/api/add',{name:q}).then(()=>flash('已后台提交下载(优先4K): '+q)).catch(e=>flash(e,false))}
-function download1080(q){jpost('/api/add',{name:q,allow1080:true}).then(()=>flash('已提交(降级1080p): '+q)).catch(e=>flash(e,false))}
-function downloadBest(q){
+const _addingTasks = new Set();
+
+async function _submitDownload(payload, label, btn){
+  const key = (payload.infohash || payload.exact_title || payload.name || '').trim().toLowerCase();
+  if (key && _addingTasks.has(key)) {
+    return flash('该资源已在提交或队列中，请勿重复点击', false);
+  }
+  if (key) {
+    _addingTasks.add(key);
+    setTimeout(() => _addingTasks.delete(key), 8000);
+  }
+
+  const origHtml = btn ? btn.innerHTML : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '⏳ 提交中...';
+    btn.style.opacity = '0.7';
+  }
+
+  try {
+    const res = await jpost('/api/add', payload);
+    if (res && res.repeated) {
+      flash(res.msg || '该任务已在进行中队列', false);
+      if (btn) { btn.innerHTML = '已在队列'; btn.disabled = true; }
+    } else {
+      flash('已提交下载: ' + label);
+      if (btn) { btn.innerHTML = '✓ 已提交'; btn.disabled = true; }
+      setTimeout(refresh, 800);
+    }
+  } catch(e) {
+    flash(e, false);
+    if (btn) { btn.disabled = false; btn.innerHTML = origHtml; btn.style.opacity = '1'; }
+    if (key) _addingTasks.delete(key);
+  }
+}
+
+function download(q, ev){
+  const btn = ev && ev.currentTarget ? ev.currentTarget : null;
+  _submitDownload({name: q}, q, btn);
+}
+
+function download1080(q, ev){
+  const btn = ev && ev.currentTarget ? ev.currentTarget : null;
+  _submitDownload({name: q, allow1080: true}, q + ' (降级1080p)', btn);
+}
+
+function downloadBest(q, ev){
+  const btn = ev && ev.currentTarget ? ev.currentTarget : null;
   const payload = {name: q};
   if (_lastSearchData && _lastSearchData.best) payload.exact_title = _lastSearchData.best;
   if (_lastSearchData && _lastSearchData.best_magnet) payload.magnet = _lastSearchData.best_magnet;
   if (_lastSearchData && _lastSearchData.best_infohash) payload.infohash = _lastSearchData.best_infohash;
-  jpost('/api/add', payload).then(()=>flash('已提交4K推荐下载: '+q)).catch(e=>flash(e,false));
+  _submitDownload(payload, q + ' (4K首选)', btn);
 }
-function downloadItem(q, type, idx){
+
+function downloadItem(q, type, idx, ev){
+  const btn = ev && ev.currentTarget ? ev.currentTarget : null;
   const list = (type === '4k') ? (_lastSearchData && _lastSearchData.q4k) : (_lastSearchData && _lastSearchData.lo1080);
   const item = list && list[idx];
   const payload = {name: q};
@@ -2187,12 +2234,19 @@ function downloadItem(q, type, idx){
     if (item.infohash) payload.infohash = item.infohash;
   }
   const label = (item && item.title) ? item.title.slice(0, 35) + '...' : q;
-  jpost('/api/add', payload).then(()=>flash('已提交所选资源下载: '+label)).catch(e=>flash(e,false));
+  _submitDownload(payload, label, btn);
 }
+
 async function wishTrack4K(name){try{await jpost('/api/wish',{name,kind:'auto'});flash('已登记心愿持续追踪4K: '+name);refresh()}catch(e){flash(e,false)}}
 async function wishToTV(name){showPage('lib');$('#showName').value=name;addShow()}
-async function wishToDL(name){jpost('/api/add',{name}).then(()=>flash('已提交下载(优先4K): '+name)).catch(e=>flash(e,false))}
-async function wishToDL1080(name){jpost('/api/add',{name,allow1080:true}).then(()=>flash('已提交(降级1080p): '+name)).catch(e=>flash(e,false))}
+async function wishToDL(name, ev){
+  const btn = ev && ev.currentTarget ? ev.currentTarget : null;
+  _submitDownload({name}, name, btn);
+}
+async function wishToDL1080(name, ev){
+  const btn = ev && ev.currentTarget ? ev.currentTarget : null;
+  _submitDownload({name, allow1080: true}, name + ' (降级1080p)', btn);
+}
 function searchWish(name){
   showPage('home');
   const input = $('#wishName');

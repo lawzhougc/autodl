@@ -1860,6 +1860,31 @@ def cmd_add(args):
         name = show_key(title)
         is_tv = bool(m) or is_tv_query(title)
         clean_lbl = clean_release(exact_title or title)
+        target_hash = (direct_infohash or (extract_infohash(direct_magnet) if direct_magnet.startswith("magnet:") else "")).upper()
+
+        # 防重复下载守卫：若该资源已在进行中队列 (cloud/nas)，坚决跳过，杜绝光鸭云端重复创建离线任务
+        existing_active = [
+            t for t in st.get("tasks", {}).values()
+            if t.get("stage") in ("cloud", "nas") and (
+                (target_hash and t.get("hash", "").upper() == target_hash)
+                or (clean_lbl and (t.get("label") == clean_lbl or t.get("label") == (exact_title or title)))
+            )
+        ]
+        if existing_active:
+            cur_stage = existing_active[0].get("stage")
+            print(f"⚠️ 资源已在下载推进中 (阶段: {cur_stage})，跳过重复提交: {clean_lbl}")
+            return
+
+        # 若在 1 小时内刚完成入库，避免误触再次重复拉取
+        if target_hash and target_hash in [h.upper() for h in st.get("processed", [])]:
+            existing_done = [
+                t for t in st.get("tasks", {}).values()
+                if (target_hash and t.get("hash", "").upper() == target_hash)
+            ]
+            if existing_done and time.time() - existing_done[-1].get("done_at", 0) < 3600:
+                print(f"⚠️ 资源在1小时内刚已入库，跳过重复提交: {clean_lbl}")
+                return
+
         if is_tv:
             s, e = (int(m.group(1)), int(m.group(2))) if m else (1, 1)
             parent_p = [CFG["cloud_root"], name]
@@ -1915,6 +1940,10 @@ def cmd_add(args):
             best = prompt_or_fallback_1080(results, args, lambda r: best_for_episode([r], s, e, "1080p"))
         if not best:
             no4k_exit(results)
+        cand_hash = (best.get("infohash") or extract_infohash(best.get("magnet") or "")).upper()
+        if cand_hash and any(t.get("stage") in ("cloud", "nas") and t.get("hash", "").upper() == cand_hash for t in st.get("tasks", {}).values()):
+            print(f"⚠️ 该集资源已在下载推进中，跳过重复提交: {name} S{s:02d}E{e:02d}")
+            return
         print(f"提交: {name} S{s:02d}E{e:02d} ← {best['title'][:70]}")
         tid, magnet, vids = submit(best, f"{name} S{s:02d}E{e:02d}", [CFG["cloud_root"], name],
                                    wanted_eps={(s, e)})
@@ -1947,6 +1976,10 @@ def cmd_add(args):
             no4k_exit(results)
         print(f"提交电影: {name} ← {best['title'][:70]}")
         label = clean_release(best["title"])
+        cand_hash = (best.get("infohash") or extract_infohash(best.get("magnet") or "")).upper()
+        if any(t.get("stage") in ("cloud", "nas") and ((cand_hash and t.get("hash", "").upper() == cand_hash) or t.get("label") == label) for t in st.get("tasks", {}).values()):
+            print(f"⚠️ 该电影资源已在下载推进中，跳过重复提交: {label}")
+            return
         tid, magnet, vids = submit(best, label, [CFG["cloud_root"], "电影", name])
         k = f"t{int(time.time()*1000)}"
         ih = extract_infohash(magnet)

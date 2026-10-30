@@ -32,6 +32,8 @@ WISH_F = os.path.join(DATA, "wishlist.json")   # {key: {name,kind,added,note}}
 
 # ----------------- 后台搜索任务管理 (避免浏览器关闭/断连导致搜索失效) -----------------
 _SEARCH_LOCK = threading.Lock()
+_IN_FLIGHT_ADDS = {}  # {dedup_key: timestamp}
+_IN_FLIGHT_LOCK = threading.Lock()
 _SEARCH_TASK = {
     "id": 0,
     "q": "",
@@ -595,16 +597,45 @@ class H(BaseHTTPRequestHandler):
                 rc, out = run_script(args)
                 return self._json(200, {"rc": rc, "out": out.strip()})
             elif self.path == "/api/add":         # 立即下载(单集/电影)
-                name = body["name"]
+                name = (body.get("name") or "").strip()
+                magnet = body.get("magnet") or ""
+                infohash = (body.get("infohash") or "").upper()
+                exact_title = body.get("exact_title") or ""
+
+                # 1. 内存级防重锁：30 秒内相同的 hash / 精确标题 / 搜索词禁止重复触发后台子进程
+                dedup_key = (infohash or exact_title or name).strip().lower()
+                now = time.time()
+                with _IN_FLIGHT_LOCK:
+                    # 清理超期 key
+                    for k in list(_IN_FLIGHT_ADDS.keys()):
+                        if now - _IN_FLIGHT_ADDS[k] > 60:
+                            _IN_FLIGHT_ADDS.pop(k, None)
+                    if dedup_key and dedup_key in _IN_FLIGHT_ADDS and (now - _IN_FLIGHT_ADDS[dedup_key] < 30):
+                        return self._json(200, {"ok": True, "msg": "该资源已在提交推进中，请勿重复点击", "repeated": True})
+                    if dedup_key:
+                        _IN_FLIGHT_ADDS[dedup_key] = now
+
+                # 2. 状态库进行中任务校验：若已有相同 hash 或标题处于 cloud / nas 阶段，直接拦截
+                try:
+                    st = g.state()
+                    active_tasks = [t for t in st.get("tasks", {}).values() if t.get("stage") in ("cloud", "nas")]
+                    for t in active_tasks:
+                        t_hash = (t.get("hash") or "").upper()
+                        t_lbl = (t.get("label") or "").lower()
+                        if (infohash and t_hash == infohash) or (exact_title and exact_title.lower() in t_lbl):
+                            return self._json(200, {"ok": True, "msg": "该资源已在进行中队列中", "repeated": True})
+                except Exception:
+                    pass
+
                 cmd = ["add", name]
                 if body.get("allow1080"):
                     cmd.append("--allow1080")
-                if body.get("exact_title"):
-                    cmd.extend(["--exact-title", body["exact_title"]])
-                if body.get("magnet"):
-                    cmd.extend(["--magnet", body["magnet"]])
-                if body.get("infohash"):
-                    cmd.extend(["--infohash", body["infohash"]])
+                if exact_title:
+                    cmd.extend(["--exact-title", exact_title])
+                if magnet:
+                    cmd.extend(["--magnet", magnet])
+                if infohash:
+                    cmd.extend(["--infohash", infohash])
                 async_run(cmd, f"add {name}")
                 return self._json(200, {"ok": True, "msg": "已提交后台下载"})
             elif self.path == "/api/search":
