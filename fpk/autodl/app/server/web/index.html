@@ -385,7 +385,8 @@ a{color:var(--acc);text-decoration:none}
 .log-path{color:#38bdf8;text-decoration:underline dotted rgba(56,189,248,0.4)}
 .grid2{display:grid;grid-template-columns:repeat(2, minmax(0, 1fr));gap:16px}
 .grid2 > *{min-width:0}
-.lib-split{display:grid;grid-template-columns:6fr 4fr;gap:18px;align-items:stretch}
+.lib-split{display:grid;grid-template-columns:6fr 4fr;gap:18px;align-items:stretch;transition:grid-template-columns 0.22s cubic-bezier(0.4,0,0.2,1)}
+.page-lib-split-4-6 .lib-split{grid-template-columns:4fr 6fr}
 .lib-header{width:100%;margin-bottom:14px}
 .seg-control{width:100%;display:grid;grid-template-columns:repeat(3, 1fr);background:var(--surface-1);border:1px solid var(--surface-border);border-radius:10px;padding:4px;gap:6px;box-sizing:border-box}
 .seg-btn{background:transparent;border:0;color:var(--dim);padding:8px 16px;border-radius:7px;font-size:13.5px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:all 0.15s cubic-bezier(0.4,0,0.2,1);user-select:none}
@@ -403,7 +404,7 @@ a{color:var(--acc);text-decoration:none}
 .page-lib-view-shows .lib-split{grid-template-columns:1fr}
 .page-lib-view-shows .lib-col-wishes{display:none!important}
 @media (max-width:900px){
-  .lib-split{grid-template-columns:1fr}
+  .lib-split,.page-lib-split-4-6 .lib-split{grid-template-columns:1fr}
   .lib-col-wishes, .lib-col-shows{height:auto;min-height:400px;max-height:600px}
 }
 
@@ -681,7 +682,7 @@ html[data-theme=light] .wish-row:hover{background:rgba(0,0,0,0.015)}
     </div>
     <div class="brand-text">
       <span class="brand-name">4kautodl</span>
-      <span class="badge-ver">v0.2.24</span>
+      <span class="badge-ver">v0.2.25</span>
     </div>
   </div>
   <div class="sub" title="影视资源自动追踪控制台">影视资源自动追踪控制台</div>
@@ -890,9 +891,10 @@ html[data-theme=light] .wish-row:hover{background:rgba(0,0,0,0.015)}
   <!-- 分段控件 (Segmented Control) 切换分栏或独立全宽视窗 -->
   <div class="lib-header">
     <div class="seg-control" id="libSegControl">
-      <button type="button" class="seg-btn on" data-view="split" onclick="switchLibView('split')">
-        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="3" width="8" height="18" rx="2"/><rect x="13" y="3" width="8" height="18" rx="2"/></svg>
-        <span>左右分栏 (6:4)</span>
+      <button type="button" class="seg-btn on" data-view="split" onclick="switchLibView('split')" title="点击切换左右占比 (6:4 ⇄ 4:6)">
+        <svg class="ico" id="splitRatioIco" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="3" width="10" height="18" rx="2"/><rect x="15" y="3" width="6" height="18" rx="2"/></svg>
+        <span id="splitRatioTxt">左右分栏 (6:4)</span>
+        <span class="pill" id="splitRatioHint" style="font-size:10.5px;padding:1px 6px">切 4:6 ⇄</span>
       </button>
       <button type="button" class="seg-btn" data-view="wishes" onclick="switchLibView('wishes')">
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>
@@ -1420,21 +1422,62 @@ applyTheme((()=>{try{return localStorage.getItem('autodl_theme')}catch(e){return
 document.querySelectorAll('#side nav button').forEach(b=>b.onclick=()=>showPage(b.dataset.page));
 showPage((()=>{try{return localStorage.getItem('autodl_page')}catch(e){return null}})()||'home',true);
 
-/* ---- 片单分段控件切换 (分栏 6:4 / 仅心愿 / 仅追剧) ---- */
+/* ---- 片单分段控件切换 (分栏 6:4 ⇄ 4:6 / 仅心愿 / 仅追剧) ---- */
+let _libSplitRatio = (()=>{try{return localStorage.getItem('autodl_lib_split_ratio')||'6:4'}catch(e){return '6:4'}})();
+
+function updateSplitRatioUI(){
+  const page = $('#page-lib');
+  if(!page) return;
+  page.classList.toggle('page-lib-split-4-6', _libSplitRatio === '4:6');
+
+  const txt = $('#splitRatioTxt');
+  const ico = $('#splitRatioIco');
+  const hint = $('#splitRatioHint');
+
+  if(_libSplitRatio === '4:6'){
+    if(txt) txt.textContent = '左右分栏 (4:6)';
+    if(ico) ico.innerHTML = '<rect x="3" y="3" width="6" height="18" rx="2"/><rect x="11" y="3" width="10" height="18" rx="2"/>';
+    if(hint) hint.textContent = '切 6:4 ⇄';
+  } else {
+    if(txt) txt.textContent = '左右分栏 (6:4)';
+    if(ico) ico.innerHTML = '<rect x="3" y="3" width="10" height="18" rx="2"/><rect x="15" y="3" width="6" height="18" rx="2"/>';
+    if(hint) hint.textContent = '切 4:6 ⇄';
+  }
+}
+
 function switchLibView(view){
   const page = $('#page-lib');
   if(!page) return;
-  page.classList.remove('page-lib-view-wishes', 'page-lib-view-shows');
-  if(view === 'wishes'){
-    page.classList.add('page-lib-view-wishes');
-  } else if(view === 'shows'){
-    page.classList.add('page-lib-view-shows');
+
+  const currentView = (()=>{
+    if(page.classList.contains('page-lib-view-wishes')) return 'wishes';
+    if(page.classList.contains('page-lib-view-shows')) return 'shows';
+    return 'split';
+  })();
+
+  if(view === 'split'){
+    // 如果已经在分栏模式下再次点击，则在 6:4 和 4:6 之间切换
+    if(currentView === 'split'){
+      _libSplitRatio = (_libSplitRatio === '6:4') ? '4:6' : '6:4';
+      try{ localStorage.setItem('autodl_lib_split_ratio', _libSplitRatio); }catch(e){}
+    }
+    page.classList.remove('page-lib-view-wishes', 'page-lib-view-shows');
+    updateSplitRatioUI();
+  } else {
+    page.classList.remove('page-lib-view-wishes', 'page-lib-view-shows');
+    if(view === 'wishes'){
+      page.classList.add('page-lib-view-wishes');
+    } else if(view === 'shows'){
+      page.classList.add('page-lib-view-shows');
+    }
   }
+
   document.querySelectorAll('#libSegControl .seg-btn').forEach(btn => {
     btn.classList.toggle('on', btn.dataset.view === view);
   });
   try{ localStorage.setItem('autodl_lib_view', view); }catch(e){}
 }
+updateSplitRatioUI();
 switchLibView((()=>{try{return localStorage.getItem('autodl_lib_view')}catch(e){return null}})()||'split');
 
 /* ---- 后台守护进程与服务心跳指示灯 ---- */
