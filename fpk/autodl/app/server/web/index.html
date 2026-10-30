@@ -268,8 +268,15 @@ html[data-theme=light] .badge-fail{background:#fef2f2;color:#b91c1c;border-color
 html[data-theme=light] .task-queue-hint{background:#ecfdf5;border-color:#a7f3d0;color:#047857}
 .task-empty-state{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px 16px}
 
+/* ---- 辅助监控区卡片与流式视窗 ---- */
+.aux-panel-card{height:280px;display:flex;flex-direction:column;margin-bottom:0!important;min-width:0;overflow:hidden}
+@media (max-width:900px){
+  .aux-panel-card{height:auto;min-height:220px;max-height:360px}
+}
+.panel-stream{flex:1;min-height:0;display:flex;flex-direction:column;overflow-y:auto;overflow-x:hidden;scrollbar-width:thin}
 .panel-stream .item{padding:9px 10px;border-bottom:1px solid var(--rowline);display:flex;justify-content:space-between;gap:10px;align-items:center}
 .panel-stream .item:last-child{border-bottom:none}
+.panel-empty-placeholder{margin:auto;padding:24px 16px;text-align:center;color:var(--dim);font-size:12.5px}
 
 #searchRes .item,.item{padding:8px;border-bottom:1px solid var(--rowline);display:flex;justify-content:space-between;gap:10px;align-items:center}
 #searchRes .t,.item .t{flex:1;min-width:0;overflow:hidden}
@@ -376,7 +383,7 @@ a{color:var(--acc);text-decoration:none}
 .log-path{color:#38bdf8;text-decoration:underline dotted rgba(56,189,248,0.4)}
 .grid2{display:grid;grid-template-columns:repeat(2, minmax(0, 1fr));gap:16px}
 .grid2 > *{min-width:0}
-.lib-split{display:grid;grid-template-columns:6fr 4fr;gap:18px;align-items:start}
+.lib-split{display:grid;grid-template-columns:6fr 4fr;gap:18px;align-items:stretch}
 .lib-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px}
 .seg-control{display:inline-flex;background:var(--surface-1);border:1px solid var(--surface-border);border-radius:9px;padding:3px;gap:4px}
 .seg-btn{background:transparent;border:0;color:var(--dim);padding:6px 13px;border-radius:7px;font-size:13px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:7px;transition:all 0.15s cubic-bezier(0.4,0,0.2,1);user-select:none}
@@ -384,11 +391,18 @@ a{color:var(--acc);text-decoration:none}
 .seg-btn.on{background:var(--acc);color:#fff;font-weight:600;box-shadow:0 1px 4px rgba(0,0,0,0.25)}
 .seg-btn .pill{font-size:11px;padding:0 6px;border-radius:99px;background:rgba(255,255,255,0.2);color:inherit;border:none}
 .seg-btn:not(.on) .pill{background:var(--hov);color:var(--dim)}
-.lib-stream{max-height:calc(100vh - 270px);min-height:300px;overflow-y:auto;padding-right:4px;padding-bottom:70px;scrollbar-width:thin}
+.lib-col-wishes, .lib-col-shows{height:calc(100vh - 215px);min-height:540px;display:flex;flex-direction:column;margin-bottom:0!important;min-width:0;overflow:hidden}
+.lib-stream{flex:1;min-height:0;display:flex;flex-direction:column;overflow-y:auto;overflow-x:hidden;padding-right:4px;scrollbar-width:thin}
+.lib-stream table{width:100%;border-collapse:collapse}
+#wishEmpty, #showEmpty{margin:auto;padding:36px 16px;text-align:center;color:var(--dim)}
 .page-lib-view-wishes .lib-split{grid-template-columns:1fr}
 .page-lib-view-wishes .lib-col-shows{display:none!important}
 .page-lib-view-shows .lib-split{grid-template-columns:1fr}
 .page-lib-view-shows .lib-col-wishes{display:none!important}
+@media (max-width:900px){
+  .lib-split{grid-template-columns:1fr}
+  .lib-col-wishes, .lib-col-shows{height:auto;min-height:400px;max-height:600px}
+}
 
 /* 心愿条目交互降噪与悬停操作 */
 .wish-row{transition:background 0.15s ease}
@@ -664,7 +678,7 @@ html[data-theme=light] .wish-row:hover{background:rgba(0,0,0,0.015)}
     </div>
     <div class="brand-text">
       <span class="brand-name">4kautodl</span>
-      <span class="badge-ver">v0.2.22</span>
+      <span class="badge-ver">v0.2.23</span>
     </div>
   </div>
   <div class="sub" title="影视资源自动追踪控制台">影视资源自动追踪控制台</div>
@@ -842,26 +856,26 @@ html[data-theme=light] .wish-row:hover{background:rgba(0,0,0,0.015)}
     </div>
   </div>
 
-  <!-- 第三层：辅助监控区 (Secondary Panels) -->
+  <!-- 第三层：辅助监控区 (Secondary Panels) - 等高布局与独立内部滚动 -->
   <div class="grid2">
     <!-- 追剧追更看板 -->
-    <div class="card" style="margin-bottom:0">
+    <div class="card aux-panel-card">
       <h2><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="2" y="7" width="20" height="15" rx="2" ry="2"/><polyline points="17 2 12 7 7 2"/></svg> 追剧追更看板
         <span class="pill" id="kpiShowsPill" style="margin-left:6px">0 部</span>
         <span style="flex:1"></span>
         <button class="mini ghost" onclick="showPage('lib')">管理追剧 ↗</button>
       </h2>
-      <div id="watchBrief" class="panel-stream" style="max-height:280px;overflow-y:auto">加载中…</div>
+      <div id="watchBrief" class="panel-stream">加载中…</div>
     </div>
 
     <!-- 排队/待上线片单 -->
-    <div class="card" style="margin-bottom:0">
+    <div class="card aux-panel-card">
       <h2><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> 排队 / 待上线片单
         <span class="pill" id="waitingPill" style="margin-left:6px">0 项</span>
         <span style="flex:1"></span>
         <button class="mini ghost" onclick="showPage('lib')">片单库 ↗</button>
       </h2>
-      <div id="waiting" class="panel-stream" style="max-height:280px;overflow-y:auto">暂无</div>
+      <div id="waiting" class="panel-stream">暂无</div>
     </div>
   </div>
 
@@ -2302,9 +2316,6 @@ async function refresh(){
         </td>
       </tr>
     `).join('');
-    // 总览里的追剧简报
-    $('#watchBrief').innerHTML=shows.length?shows.map(s=>
-      `<div class="item"><div class="t"><b>${esc(s.name)}</b> <span class="dim">S${String(s.last[0]).padStart(2,'0')}E${String(s.last[1]).padStart(2,'0')}</span></div></div>`).join(''):'暂无，去「片单」登记';
     // 侧栏与顶栏计数
     const wkeys=Object.keys(waiting||{});
     $('#navCounts').textContent=`${keys.length}/${shows.length}`;
@@ -2359,7 +2370,7 @@ async function refresh(){
               <span class="tag ${s.enabled!==false?'nas':'cloud'}">${s.enabled!==false?'追更中':'已暂停'}</span>
             </div>
           `).join('')
-        : '<div class="dim" style="padding:16px;text-align:center">暂无追剧，可点击右上角管理</div>';
+        : '<div class="dim panel-empty-placeholder">暂无追剧剧目，可点击右上角前往片单管理</div>';
     }
 
     // 第二层：右侧 进行中任务队列 (带速率、阶段胶囊、动态进度条与独立滚动表格)
@@ -2532,7 +2543,7 @@ async function refresh(){
           witems.push(`<div class="item"><div class="t"><b>${esc(w.name)}</b> <span class="dim">${w.kind==='tv'?'剧集':'电影'}心愿</span></div><span class="tag sub">待抓取</span></div>`);
         }
       });
-      wtEl.innerHTML = witems.length ? witems.join('') : '<div class="dim" style="padding:16px;text-align:center">暂无排队项</div>';
+      wtEl.innerHTML = witems.length ? witems.join('') : '<div class="dim panel-empty-placeholder">当前暂无排队项</div>';
     }
   }catch(e){flash('刷新失败: '+e,false)}
 }
