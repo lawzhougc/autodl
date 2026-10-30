@@ -78,6 +78,35 @@ def log(msg):
         with open(LOG, "a", encoding="utf-8") as f: f.write(line + "\n")
     except Exception: pass
 
+# ---------------------------------------------------------------- 错误防刷屏与节流
+_LAST_ERRORS = {}
+
+def log_throttled(key: str, msg: str, interval: int = 600):
+    """
+    对高频重复出现的错误进行节流记录：
+    - 第一次出现立即输出详细日志；
+    - 若相同错误持续，默认每 10 分钟最多汇总输出一次，彻底避免每 30 秒刷屏数千行；
+    - 当状态恢复正常或错误变更时即时清除并输出。
+    """
+    now = time.time()
+    info = _LAST_ERRORS.get(key)
+    if not info or info.get("last_msg") != msg:
+        _LAST_ERRORS[key] = {"last_msg": msg, "first_time": now, "last_log": now, "count": 1}
+        log(msg)
+        return
+    info["count"] += 1
+    if now - info["last_log"] >= interval:
+        elapsed_min = round((now - info["first_time"]) / 60, 1)
+        log(f"{msg} (已持续出现 {info['count']} 次，约 {elapsed_min} 分钟)")
+        info["last_log"] = now
+
+def clear_throttled_error(key: str, recovery_msg: str = None):
+    """当异常状态恢复正常时调用，清除节流并在需要时输出恢复通知"""
+    if key in _LAST_ERRORS:
+        info = _LAST_ERRORS.pop(key)
+        if recovery_msg and info.get("count", 0) > 1:
+            log(recovery_msg)
+
 def event(msg):
     log("EVENT " + msg)
     try:
@@ -165,6 +194,9 @@ def gy_check_login():
     try:
         d = http_json(GY + "/api/user", timeout=5)
     except Exception as e:
+        err_s = str(e)
+        if any(w in err_s for w in ("无效token", "117", "401", "未登录")):
+            raise RuntimeError("光鸭云盘当前未登录或登录态已失效！请先打开 fnOS 应用中心的「光鸭网盘」，扫码登录后再试") from None
         raise RuntimeError(f"无法连接光鸭云盘 App (端口 8998): {e}。请确保已在 fnOS 安装并启动光鸭网盘") from None
     if d.get("is_logged_in") is False or d.get("error"):
         raise RuntimeError("光鸭云盘当前未登录或登录态已失效！请先打开 fnOS 应用中心的「光鸭网盘」，扫码登录后再试")
@@ -256,9 +288,17 @@ def gy_cloud_tasks(pages=2):
             d = gy_get(f"/api/cloud-add/tasks?page={p}&pageSize=100", timeout=60)
             lst = d.get("list") or (d.get("data") or {}).get("list") or []
             out += lst
+            clear_throttled_error("gy_cloud_tasks", "✅ 光鸭云盘连接及云任务列表已恢复正常")
             if len(lst) < 100: break
         except Exception as e:
-            log(f"获取云任务列表第 {p} 页异常: {e}")
+            err_str = str(e)
+            if any(w in err_str for w in ("无效token", "code\":117", "code\": 117", "401 Error calling")):
+                friendly_msg = "⚠️ 光鸭网盘登录态已失效 (无效token/code:117)！请在 fnOS 打开「光鸭网盘」应用重新扫码登录"
+            elif any(w in err_str for w in ("无法连接", "Connection refused", "Failed to establish")):
+                friendly_msg = "⚠️ 无法连接光鸭网盘 App (端口 8998)，请确保已在 fnOS 启动「光鸭网盘」"
+            else:
+                friendly_msg = f"⚠️ 获取云任务列表第 {p} 页异常: {e}"
+            log_throttled("gy_cloud_tasks", friendly_msg, interval=600)
             break
     return out
 
@@ -291,8 +331,16 @@ def gy_transfers():
     """获取 NAS 下载传输状态，统一标准化映射为 {str(taskId): item_dict}"""
     try:
         raw = gy_get("/api/transfers", timeout=30)
+        clear_throttled_error("gy_transfers", "✅ 光鸭 NAS 传输列表已恢复正常")
     except Exception as e:
-        log(f"获取传输列表失败: {e}")
+        err_str = str(e)
+        if any(w in err_str for w in ("无效token", "code\":117", "code\": 117", "401 Error calling")):
+            friendly_msg = "⚠️ 光鸭网盘登录态已失效 (无效token)！请在 fnOS 打开「光鸭网盘」应用重新扫码登录"
+        elif any(w in err_str for w in ("无法连接", "Connection refused", "Failed to establish")):
+            friendly_msg = "⚠️ 无法连接光鸭网盘 App (端口 8998)"
+        else:
+            friendly_msg = f"⚠️ 获取传输列表失败: {e}"
+        log_throttled("gy_transfers", friendly_msg, interval=600)
         return {}
     if isinstance(raw, dict):
         if "list" in raw and isinstance(raw["list"], list):
@@ -1225,6 +1273,9 @@ def submit(res, label, parent_path, wanted_eps=None, min_mb=None):
 # ---------------------------------------------------------------- 推进任务
 def phase_cloud(st):
     """stage=cloud: 查云任务, 完成则启动 NAS 下载"""
+    cloud_items = [t for t in st.get("tasks", {}).values() if t.get("stage") == "cloud"]
+    if not cloud_items:
+        return
     tasks = {str(t.get("taskId")): t for t in gy_cloud_tasks() if t.get("taskId") is not None}
     for k, t in list(st["tasks"].items()):
         if t["stage"] != "cloud": continue
@@ -1344,6 +1395,9 @@ def start_nas_for_task(st, k, t, fallback_name=None, fallback_size=0):
 
 def phase_nas(st):
     """stage=nas: 查 aria2 传输, 全部完成→字幕→收尾"""
+    nas_items = [t for t in st.get("tasks", {}).values() if t.get("stage") == "nas"]
+    if not nas_items:
+        return
     transfers = gy_transfers()
     for k, t in list(st["tasks"].items()):
         if t["stage"] != "nas": continue

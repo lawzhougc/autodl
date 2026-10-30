@@ -33,7 +33,7 @@ def get_version():
             m = re.match(r'^\s*version\s*=\s*["\']?([^"\'\s]+)', line)
             if m:
                 return m.group(1)
-    return "0.2.20"
+    return "0.2.21"
 
 
 def run_build():

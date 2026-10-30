@@ -166,8 +166,14 @@ def check_service_health():
             gy_ok, gy_msg = True, "正常"
         else:
             gy_msg = "未登录"
-    except Exception:
-        gy_msg = "未连接"
+    except Exception as e:
+        err_s = str(e)
+        if any(w in err_s for w in ("无效token", "117", "401", "未登录")):
+            gy_msg = "登录态失效(需扫码)"
+        elif "HTTP 500" in err_s:
+            gy_msg = "服务异常(500)"
+        else:
+            gy_msg = "未连接"
 
     jt_ok, jt_msg = False, "未连接"
     jt_url = (g.CFG.get("jackett_url") or g.JT or "http://127.0.0.1:9117").rstrip("/")
@@ -683,12 +689,19 @@ if __name__ == "__main__":
         s.close()
     os.makedirs(os.path.join(DATA, "logs"), exist_ok=True)
 
-    # 启动后台推进轮询线程: 每 30 秒自动执行一次 gy_autodl poll (推进 cloud -> nas -> 字幕/完成)
+    # 启动后台推进轮询线程: 存在活跃任务时每 30 秒执行一次 gy_autodl poll (推进 cloud -> nas -> 字幕/完成)
     def _bg_poll_worker():
+        idle_counter = 0
         while True:
             try:
                 time.sleep(30)
-                run_script(["poll"], timeout=120)
+                st = g.state()
+                has_active = any(t.get("stage") in ("cloud", "nas") for t in st.get("tasks", {}).values())
+                idle_counter += 1
+                # 存在活跃任务每 30 秒执行；完全空闲时每 5 分钟 (10 次循环) 执行一次用于常规生命周期维护
+                if has_active or idle_counter >= 10:
+                    idle_counter = 0
+                    run_script(["poll"], timeout=120)
             except Exception:
                 pass
     t_poll = threading.Thread(target=_bg_poll_worker, daemon=True)
