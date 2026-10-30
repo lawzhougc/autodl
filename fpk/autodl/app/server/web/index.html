@@ -2478,7 +2478,8 @@ async function refresh(){
           <button class="mini ghost" title="删除记录" onclick="delTask('${esc(t.key)}')">✕</button>
         </td>
       </tr>`;
-    }).join('');
+      }).join('');
+    }
     // 目录路径设置回填
     if(!$('#cfgMediaRoot').dataset.init){
       $('#cfgMediaRoot').value = cfg.media_root || '/vol3/1000/媒体库2';
