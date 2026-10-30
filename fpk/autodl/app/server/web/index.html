@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>影视资源自动追踪控制台</title>
+<title>4kautodl - 影视资源自动追踪控制台</title>
 <style>
 :root{
   --bg-base:#0b0f19;
@@ -215,6 +215,17 @@ html[data-theme=light] .bar{background:rgba(0,0,0,0.06);border-color:rgba(0,0,0,
 .filter-pill.on{background:var(--acc);color:#fff;border-color:var(--acc)}
 .search-item-list{padding:6px 10px}
 .search-item-title{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px;max-width:100%}
+
+/* ---- 全能搜索默认导览与快捷探索 ---- */
+.search-default-guide{display:flex;flex-direction:column;gap:12px;margin-top:12px;padding-top:12px;border-top:1px dashed var(--rowline);flex:1}
+.search-guide-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.search-guide-title{font-size:11.5px;font-weight:600;color:var(--dim);display:flex;align-items:center;gap:5px;letter-spacing:0.2px}
+.search-quick-tags{display:flex;flex-wrap:wrap;gap:6px}
+.search-tag-pill{display:inline-flex;align-items:center;padding:4px 9px;border-radius:6px;font-size:11.5px;color:var(--tx);background:var(--surface-2);border:1px solid var(--surface-border);cursor:pointer;transition:all 0.15s cubic-bezier(0.4,0,0.2,1);user-select:none}
+.search-tag-pill:hover{border-color:var(--acc);color:var(--acc);background:rgba(79,140,255,0.08);transform:translateY(-1px)}
+.search-feature-cards{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:auto}
+.search-feat-item{display:flex;align-items:center;gap:7px;padding:7px 10px;border-radius:7px;background:var(--surface-2);border:1px solid var(--surface-border);font-size:11.5px;color:var(--dim)}
+.search-feat-item b{color:var(--tx);font-weight:600}
 
 /* ---- 任务特征标签与语义化徽章 ---- */
 .spec-tag{font-size:10px;font-weight:600;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;padding:1px 5px;border-radius:4px;background:rgba(255,255,255,0.06);border:1px solid var(--line);color:var(--dim);letter-spacing:0.2px;white-space:nowrap}
@@ -634,11 +645,11 @@ html[data-theme=light] .wish-row:hover{background:rgba(0,0,0,0.015)}
       </svg>
     </div>
     <div class="brand-text">
-      <span class="brand-name">影视追踪</span>
-      <span class="badge-ver">v0.2.19</span>
+      <span class="brand-name">4kautodl</span>
+      <span class="badge-ver">v0.2.20</span>
     </div>
   </div>
-  <div class="sub">搜索 · 离线 · NAS · 字幕</div>
+  <div class="sub" title="影视资源自动追踪控制台">影视资源自动追踪控制台</div>
   <nav>
     <button data-page="home" class="on"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg><span>总览</span></button>
     <button data-page="lib"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg><span>片单</span><span class="pill" id="navCounts"></span></button>
@@ -726,7 +737,7 @@ html[data-theme=light] .wish-row:hover{background:rgba(0,0,0,0.015)}
   <!-- 第二层：高频工作区 (Quick Action & Active Tasks) -->
   <div class="grid2 mb" style="align-items:start">
     <!-- 全能搜索登记框 (带清晰的推荐/降级切换) -->
-    <div class="card" style="display:flex;flex-direction:column;margin-bottom:0;min-width:0">
+    <div class="card" id="searchCard" style="display:flex;flex-direction:column;margin-bottom:0;min-width:0;min-height:290px">
       <h2><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg> 全能搜索登记
         <span class="dim" style="font-size:11px;font-weight:normal;margin-left:auto">4K首选 · 降级推荐</span>
       </h2>
@@ -748,21 +759,48 @@ html[data-theme=light] .wish-row:hover{background:rgba(0,0,0,0.015)}
       </div>
       <div class="dim" style="font-size:12px;line-height:1.4">支持中英文自动识别与双语分词。输入单集如 <code>S02E07</code> 可直接单集检索。</div>
 
+      <!-- 默认导览区：快捷热门词与特性提示，保持与右侧进行中任务卡片对称 -->
+      <div id="searchDefaultArea" class="search-default-guide">
+        <div class="search-guide-head">
+          <span class="search-guide-title"><svg class="ico" style="width:13px;height:13px;color:var(--warn)" viewBox="0 0 24 24" fill="none" stroke="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> 快捷探索 / 热门搜索</span>
+          <span class="dim" style="font-size:11px">点击直接检索</span>
+        </div>
+        <div class="search-quick-tags">
+          <span class="search-tag-pill" onclick="quickFillSearch('曼达洛人 S03')">曼达洛人 S03</span>
+          <span class="search-tag-pill" onclick="quickFillSearch('辐射 S01')">辐射 S01</span>
+          <span class="search-tag-pill" onclick="quickFillSearch('龙之家族 S02')">龙之家族 S02</span>
+          <span class="search-tag-pill" onclick="quickFillSearch('沙丘2')">沙丘2</span>
+          <span class="search-tag-pill" onclick="quickFillSearch('奥本海默')">奥本海默</span>
+          <span class="search-tag-pill" onclick="quickFillSearch('头脑特工队2')">头脑特工队2</span>
+          <span class="search-tag-pill" onclick="quickFillSearch('企鹅人 S01')">企鹅人 S01</span>
+        </div>
+        <div class="search-feature-cards">
+          <div class="search-feat-item">
+            <span style="color:var(--acc)">✦</span>
+            <span><b>4K UHD / HDR</b> 优先匹配</span>
+          </div>
+          <div class="search-feat-item">
+            <span style="color:var(--ok)">✓</span>
+            <span><b>115秒传 + NAS</b> 自动化入库</span>
+          </div>
+        </div>
+      </div>
+
       <!-- 搜索结果视窗：max-height: 480px; 滚动视窗 + 顶部固定过滤标签 -->
       <div id="searchRes" class="search-viewport" style="display:none"></div>
     </div>
 
     <!-- 进行中任务队列 (带速率、阶段胶囊、动态进度条) -->
-    <div class="card" style="display:flex;flex-direction:column;margin-bottom:0;min-width:0">
+    <div class="card" style="display:flex;flex-direction:column;margin-bottom:0;min-width:0;min-height:290px">
       <h2><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> 进行中任务队列
         <span class="pill" id="kpiActivePill" style="margin-left:6px">0</span>
       </h2>
-      <div style="min-height:220px;max-height:520px;overflow-y:auto">
+      <div style="min-height:220px;max-height:520px;overflow-y:auto;display:flex;flex-direction:column;flex:1">
         <table class="task-table">
           <thead><tr><th>任务 / 资源特征</th><th style="width:145px">阶段状态 / 动态进度</th><th style="width:36px;text-align:right"></th></tr></thead>
           <tbody id="taskList"></tbody>
         </table>
-        <div class="dim" id="taskEmpty" style="display:none;text-align:center;padding:36px 0">暂无进行中任务</div>
+        <div class="dim" id="taskEmpty" style="display:none;text-align:center;padding:36px 0;margin:auto">暂无进行中任务</div>
       </div>
     </div>
   </div>
@@ -1830,6 +1868,21 @@ let _searchTimer = null;
 let _lastSearchData = null;
 let _searchFilter = 'all'; // 'all' | '4k' | '1080'
 
+function quickFillSearch(title){
+  const inp = $('#wishName');
+  if(!inp) return;
+  inp.value = title;
+  inp.focus();
+  doSearch();
+}
+
+function closeSearchRes(){
+  const s = $('#searchRes');
+  if(s) s.style.display = 'none';
+  const def = $('#searchDefaultArea');
+  if(def) def.style.display = 'flex';
+}
+
 function applySearchFilter(filter){
   _searchFilter = filter;
   if(!_lastSearchData) return;
@@ -1838,6 +1891,8 @@ function applySearchFilter(filter){
 
 function renderSearchResults(q, d){
   _lastSearchData = d;
+  const def = $('#searchDefaultArea');
+  if(def) def.style.display = 'none';
   const box = $('#searchRes');
   box.style.display = 'block';
 
@@ -1854,7 +1909,7 @@ function renderSearchResults(q, d){
           <span class="dim" style="font-size:11.5px">· 共 ${d.total || totalCount} 条 · ${d.kind==='tv'?'剧集':'电影'}</span>
           ${d.recognized ? `<span class="dim" style="font-size:11px;margin-left:4px">(识别: <b>${esc(d.recognized)}</b>)</span>` : ''}
         </div>
-        <button class="mini ghost" style="flex-shrink:0" onclick="$('#searchRes').style.display='none'">✕ 收起视窗</button>
+        <button class="mini ghost" style="flex-shrink:0" onclick="closeSearchRes()">✕ 收起视窗</button>
       </div>
       <div class="search-filter-pills">
         <span class="filter-pill ${_searchFilter==='all'?'on':''}" onclick="applySearchFilter('all')">全部 (${totalCount})</span>
@@ -1960,13 +2015,15 @@ async function checkSearchStatus(){
     const box = $('#searchRes');
     if(!st || st.status === 'idle') return;
     if(st.status === 'running'){
+      const def = $('#searchDefaultArea');
+      if(def) def.style.display = 'none';
       box.style.display = 'block';
       const sec = Math.round((Date.now() - (st.start_time * 1000)) / 1000);
       box.innerHTML = `
         <div class="search-sticky-head">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
             <span class="dim" style="min-width:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="⏳ 正在后台检索 6 个 Jackett 索引器 + 原生源: 「${esc(st.q)}」 (${sec}s)">⏳ 正在后台检索 6 个 Jackett 索引器 + 原生源: <b>「${esc(st.q)}」</b> (${sec}s)</span>
-            <button class="mini ghost" style="flex-shrink:0" onclick="$('#searchRes').style.display='none'">✕ 隐藏</button>
+            <button class="mini ghost" style="flex-shrink:0" onclick="closeSearchRes()">✕ 隐藏</button>
           </div>
         </div>
         <div style="padding:24px;text-align:center">
@@ -1980,12 +2037,14 @@ async function checkSearchStatus(){
       renderSearchResults(st.q, st.data);
     } else if(st.status === 'error'){
       if(_searchTimer){ clearInterval(_searchTimer); _searchTimer = null; }
+      const def = $('#searchDefaultArea');
+      if(def) def.style.display = 'none';
       box.style.display = 'block';
       box.innerHTML = `
         <div class="search-sticky-head">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
             <span style="color:var(--bad);min-width:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">搜索「${esc(st.q)}」失败: ${esc(st.error)}</span>
-            <button class="mini ghost" style="flex-shrink:0" onclick="$('#searchRes').style.display='none'">✕ 关闭</button>
+            <button class="mini ghost" style="flex-shrink:0" onclick="closeSearchRes()">✕ 关闭</button>
           </div>
         </div>
       `;
@@ -1995,11 +2054,12 @@ async function checkSearchStatus(){
 
 async function doSearch(){
   const q=$('#wishName').value.trim(); if(!q)return flash('先填搜索词',false);
+  const def = $('#searchDefaultArea'); if(def) def.style.display = 'none';
   const box=$('#searchRes');box.style.display='block';
   box.innerHTML=`<div class="search-sticky-head">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
       <span class="dim" style="min-width:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="⏳ 正在后台搜索: 「${esc(q)}」 (约30-60秒，窗口关闭不影响)…">⏳ 正在后台搜索: <b>「${esc(q)}」</b> (约30-60秒，窗口关闭不影响)…</span>
-      <button class="mini ghost" style="flex-shrink:0" onclick="$('#searchRes').style.display='none'">✕ 隐藏</button>
+      <button class="mini ghost" style="flex-shrink:0" onclick="closeSearchRes()">✕ 隐藏</button>
     </div>
   </div>`;
   try{

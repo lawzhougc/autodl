@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 影视资源自动追踪控制台 —— 一键安装脚本
+# 4kautodl —— 影视资源自动追踪控制台 一键安装脚本
 # 用法: ./install.sh [安装目录] [--skip-check]
 #   --skip-check  跳过前置依赖检查强制安装
 set -euo pipefail
