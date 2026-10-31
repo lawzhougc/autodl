@@ -1,0 +1,42 @@
+{
+  "cli_version": "0.12.2",
+  "checkpoint_id": "01M68JT4AV7ZDA5DQJVP03ZENP",
+  "session_id": "0c1d5ca9-b828-40d5-aa06-448923ccc3dc",
+  "strategy": "manual-commit",
+  "created_at": "2026-10-31T08:56:53.8046569Z",
+  "branch": "master",
+  "checkpoints_count": 2,
+  "files_touched": [
+    "autodl-0.2.28.fpk",
+    "autodl.fpk",
+    "config.example.json",
+    "fpk/autodl/app/server/config.example.json",
+    "fpk/autodl/app/server/gy_autodl.py",
+    "fpk/autodl/app/server/web/app.py",
+    "fpk/autodl/app/server/web/index.html",
+    "fpk/autodl/manifest",
+    "gy_autodl.py",
+    "web/app.py",
+    "web/index.html"
+  ],
+  "agent": "Antigravity",
+  "model": "gemini-3.8-flash-high",
+  "turn_id": "fe1a557e8145",
+  "redaction": {
+    "replacements": 136,
+    "layers": {
+      "betterleaks": 16,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 120,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 2
+  }
+}
