@@ -682,7 +682,7 @@ html[data-theme=light] .wish-row:hover{background:rgba(0,0,0,0.015)}
     </div>
     <div class="brand-text">
       <span class="brand-name">4kautodl</span>
-      <span class="badge-ver">v0.2.27</span>
+      <span class="badge-ver">v0.2.28</span>
     </div>
   </div>
   <div class="sub" title="影视资源自动追踪控制台">影视资源自动追踪控制台</div>
@@ -1209,7 +1209,100 @@ html[data-theme=light] .wish-row:hover{background:rgba(0,0,0,0.015)}
     </div>
   </div>
 
-  <!-- 4. Jackett 服务配置 -->
+  <!-- 4. 字幕源与抓取偏好 -->
+  <div class="card cfg-card">
+    <div class="cfg-card-head">
+      <div class="cfg-card-title-wrap">
+        <h2><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M4 6h16M4 12h16m-7 6h7"/><rect width="18" height="18" x="3" y="3" rx="2"/></svg> 字幕源与抓取偏好</h2>
+        <div class="dim">配置自动中文字幕下载源（内嵌提取、射手网、字幕库 zmk.pw、SubHD）及语言与格式排序规则。</div>
+      </div>
+      <button type="button" class="btn mini ghost cfg-card-save-btn" onclick="saveAllCfg()" title="保存所有设置">保存设置</button>
+    </div>
+    <div class="cfg-form-group">
+      <div class="cfg-form-row">
+        <div class="cfg-label-col">
+          <div class="cfg-field-title">字幕首选语种</div>
+          <div class="cfg-field-desc">优先选择的字幕语言类型（默认优先下载简中英语双语）</div>
+        </div>
+        <div class="cfg-control-col">
+          <select id="subPreferLang" style="width:240px">
+            <option value="bilingual">简中英语双语优先（推荐）</option>
+            <option value="chs">简体中文优先</option>
+            <option value="cht">繁体中文优先</option>
+          </select>
+        </div>
+      </div>
+      <div class="cfg-form-row">
+        <div class="cfg-label-col">
+          <div class="cfg-field-title">字幕首选格式</div>
+          <div class="cfg-field-desc">优先下载保存的字幕文件扩展名（默认优先 .ass 特效与精美排版格式）</div>
+        </div>
+        <div class="cfg-control-col">
+          <select id="subPreferFormat" style="width:240px">
+            <option value="ass">.ass 格式优先（精美特效与字体样式，推荐）</option>
+            <option value="srt">.srt 格式优先（纯文本，全端最高兼容度）</option>
+          </select>
+        </div>
+      </div>
+      <div class="cfg-form-row">
+        <div class="cfg-label-col">
+          <div class="cfg-field-title">字幕下载源</div>
+          <div class="cfg-field-desc">勾选启用的字幕下载源（系统将按选中顺序依次检索匹配）</div>
+        </div>
+        <div class="cfg-control-col">
+          <div class="fmt-pill-group">
+            <label class="fmt-pill"><input type="checkbox" class="subSrcItem" value="embedded" checked> 内嵌字幕提取</label>
+            <label class="fmt-pill"><input type="checkbox" class="subSrcItem" value="shooter" checked> 射手网 (Shooter)</label>
+            <label class="fmt-pill"><input type="checkbox" class="subSrcItem" value="zimuku" checked> 字幕库 (zmk.pw)</label>
+            <label class="fmt-pill"><input type="checkbox" class="subSrcItem" value="subhd"> SubHD</label>
+          </div>
+        </div>
+      </div>
+      <div class="cfg-form-row">
+        <div class="cfg-label-col">
+          <div class="cfg-field-title">字幕库 (zmk.pw) 启用</div>
+          <div class="cfg-field-desc">国内知名影视字幕聚合源，内置毫秒级 OCR 自动识别过盾</div>
+        </div>
+        <div class="cfg-control-col">
+          <label class="switch">
+            <input id="zmkEnabled" type="checkbox" checked>
+            <span class="switch-slider"></span>
+            <span class="switch-text">启用字幕库</span>
+          </label>
+        </div>
+      </div>
+      <div class="cfg-form-row">
+        <div class="cfg-label-col">
+          <div class="cfg-field-title">字幕库站点地址</div>
+          <div class="cfg-field-desc">默认 https://zmk.pw（支持填入可用镜像，如 https://zimuku.org）</div>
+        </div>
+        <div class="cfg-control-col">
+          <input id="zmkUrl" type="text" placeholder="https://zmk.pw" style="width:280px">
+        </div>
+      </div>
+      <div class="cfg-form-row">
+        <div class="cfg-label-col">
+          <div class="cfg-field-title">字幕库 Cookie (可选)</div>
+          <div class="cfg-field-desc">留空系统将自动识别过盾；若被频率拦截可填入浏览器中获得的 Cookie</div>
+        </div>
+        <div class="cfg-control-col">
+          <input id="zmkCookie" type="password" placeholder="留空自动识别过盾；可选填浏览器 Cookie" style="width:280px">
+        </div>
+      </div>
+      <div class="cfg-form-row">
+        <div class="cfg-label-col">
+          <div class="cfg-field-title">SubHD 账号配置 (可选)</div>
+          <div class="cfg-field-desc">填入 SubHD 账号密码后可启用 SubHD 字幕源检索</div>
+        </div>
+        <div class="cfg-control-col" style="display:flex;gap:8px">
+          <input id="cfgSubhdEmail" type="text" placeholder="邮箱" style="width:136px">
+          <input id="cfgSubhdPassword" type="password" placeholder="密码" style="width:136px">
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 5. Jackett 服务配置 -->
   <div class="card cfg-card">
     <div class="cfg-card-head">
       <div class="cfg-card-title-wrap">
@@ -1519,6 +1612,7 @@ function getCfgSnapshot(){
   const getNum = id => { const el = $(id); return el ? +el.value : 0; };
   const getBool = id => { const el = $(id); return el ? !!el.checked : false; };
   const allowed = [...document.querySelectorAll('.fmtAllowed')].filter(x=>x.checked).map(x=>x.value).sort().join(',');
+  const subSrcs = [...document.querySelectorAll('.subSrcItem')].filter(x=>x.checked).map(x=>x.value).sort().join(',');
 
   return JSON.stringify({
     mr: getVal('#cfgMediaRoot'),
@@ -1539,6 +1633,14 @@ function getCfgSnapshot(){
     hdr: getBool('#fqHdr'),
     sizeMin: getNum('#fqSizeMin'),
     sizeMax: getNum('#fqSizeMax'),
+    subLang: getVal('#subPreferLang'),
+    subFmt: getVal('#subPreferFormat'),
+    subSrcs: subSrcs,
+    zmkEnabled: getBool('#zmkEnabled'),
+    zmkUrl: getVal('#zmkUrl'),
+    zmkCookie: getVal('#zmkCookie'),
+    subhdEmail: getVal('#cfgSubhdEmail'),
+    subhdPwd: getVal('#cfgSubhdPassword'),
     jtUrl: getVal('#cfgJtUrl'),
     jtKey: getVal('#cfgJtKey'),
     jtPath: getVal('#cfgJtPath')
@@ -1608,6 +1710,14 @@ async function saveAllCfg(){
     wanted_lang: $('#fqLang').value,
     size_min_gb: +$('#fqSizeMin').value || 0,
     size_max_gb: +$('#fqSizeMax').value || 0,
+    sub_prefer_lang: $('#subPreferLang').value,
+    sub_prefer_format: $('#subPreferFormat').value,
+    sub_sources: [...document.querySelectorAll('.subSrcItem')].filter(x=>x.checked).map(x=>x.value),
+    zmk_enabled: $('#zmkEnabled').checked,
+    zmk_url: $('#zmkUrl').value.trim() || 'https://zmk.pw',
+    zmk_cookie: $('#zmkCookie').value.trim(),
+    subhd_email: $('#cfgSubhdEmail').value.trim(),
+    subhd_password: $('#cfgSubhdPassword').value.trim(),
     jackett_url: $('#cfgJtUrl').value.trim() || 'http://127.0.0.1:9117',
     jackett_apikey: $('#cfgJtKey').value.trim(),
     jackett_config: $('#cfgJtPath').value.trim()
@@ -1658,8 +1768,9 @@ async function saveAllCfg(){
 
     ['#cfgMediaRoot','#cfgCloudRoot','#cfgBatch','#cfgGap','#cfgBackfill','#cfgAuto','#cfgMax','#cfgSearchGap',
      '#fqQuality','#fqFallback','#fqPreferFmt','#fqCodec','#fqSource','#fqHdr','#fqSizeMin','#fqSizeMax','#fqLang',
+     '#subPreferLang','#subPreferFormat','#zmkEnabled','#zmkUrl','#zmkCookie','#cfgSubhdEmail','#cfgSubhdPassword',
      '#cfgJtUrl','#cfgJtKey','#cfgJtPath'].forEach(k=>{const el=$(k);if(el)delete el.dataset.init});
-    document.querySelectorAll('.fmtAllowed').forEach(x=>delete x.dataset.init);
+    document.querySelectorAll('.fmtAllowed, .subSrcItem').forEach(x=>delete x.dataset.init);
     refresh();
   }catch(e){
     allSaveBtns.forEach(b => {
@@ -1673,8 +1784,9 @@ async function saveAllCfg(){
 function resetCfg(){
   ['#cfgMediaRoot','#cfgCloudRoot','#cfgBatch','#cfgGap','#cfgBackfill','#cfgAuto','#cfgMax','#cfgSearchGap',
    '#fqQuality','#fqFallback','#fqPreferFmt','#fqCodec','#fqSource','#fqHdr','#fqSizeMin','#fqSizeMax','#fqLang',
+   '#subPreferLang','#subPreferFormat','#zmkEnabled','#zmkUrl','#zmkCookie','#cfgSubhdEmail','#cfgSubhdPassword',
    '#cfgJtUrl','#cfgJtKey','#cfgJtPath'].forEach(k=>{const el=$(k);if(el)delete el.dataset.init});
-  document.querySelectorAll('.fmtAllowed').forEach(x=>delete x.dataset.init);
+  document.querySelectorAll('.fmtAllowed, .subSrcItem').forEach(x=>delete x.dataset.init);
   _savedCfgSnapshot = null;
   refresh().then(()=>{
     flash('已重置为当前保存的设置');
@@ -2604,6 +2716,20 @@ async function refresh(){
       $('#fqSizeMin').value = cfg.size_min_gb||0;
       $('#fqSizeMax').value = cfg.size_max_gb||0;
       ['#fqQuality','#fqFallback','#fqPreferFmt','#fqCodec','#fqSource','#fqHdr','#fqSizeMin','#fqSizeMax','#fqLang']
+        .forEach(k=>$(k).dataset.init='1');
+    }
+    // ---- 字幕源与偏好配置回填 ----
+    if(!$('#subPreferLang').dataset.init){
+      $('#subPreferLang').value = cfg.sub_prefer_lang || 'bilingual';
+      $('#subPreferFormat').value = cfg.sub_prefer_format || 'ass';
+      const srcs = cfg.sub_sources || ['embedded', 'shooter', 'zimuku'];
+      document.querySelectorAll('.subSrcItem').forEach(x=>{x.checked = srcs.includes(x.value); x.dataset.init='1'});
+      $('#zmkEnabled').checked = cfg.zmk_enabled !== false;
+      $('#zmkUrl').value = cfg.zmk_url || 'https://zmk.pw';
+      $('#zmkCookie').value = cfg.zmk_cookie || '';
+      $('#cfgSubhdEmail').value = cfg.subhd_email || '';
+      $('#cfgSubhdPassword').value = cfg.subhd_password || '';
+      ['#subPreferLang','#subPreferFormat','#zmkEnabled','#zmkUrl','#zmkCookie','#cfgSubhdEmail','#cfgSubhdPassword']
         .forEach(k=>$(k).dataset.init='1');
     }
     // ---- Jackett 配置回填 ----

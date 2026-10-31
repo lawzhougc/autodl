@@ -1,4 +1,15 @@
 {
+ "sub_prefer_lang": "bilingual",
+ "sub_prefer_format": "ass",
+ "sub_sources": [
+  "embedded",
+  "shooter",
+  "zimuku",
+  "subhd"
+ ],
+ "zmk_enabled": true,
+ "zmk_url": "https://zmk.pw",
+ "zmk_cookie": "",
  "subhd_email": "",
  "subhd_password": "",
  "batch_size": 2,

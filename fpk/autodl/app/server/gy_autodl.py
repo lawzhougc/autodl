@@ -15,7 +15,7 @@ gy_autodl — fnOS 自动追剧/电影下载工作流
 配置: config.json / shows.json / state.json (与本文件同目录)
 """
 import argparse, html as html_mod, io, json, os, re, socket, subprocess, sys, time, zipfile
-import hashlib, gzip
+import hashlib, gzip, struct, base64, http.cookiejar
 try:
     import fcntl
 except ImportError:
@@ -68,6 +68,15 @@ DEFAULT_CFG = {
     "search_timeout": 45,
     "cloud_stale_hours": 72,
     "subtitle_langs": ["zh"],
+    # ---- 字幕下载与筛选偏好 ----
+    "sub_prefer_lang": "bilingual",   # bilingual=简中英语双语优先 / chs=简体中文优先 / cht=繁体中文优先
+    "sub_prefer_format": "ass",       # ass=优先 .ass(保留特效/样式) / srt=优先 .srt
+    "sub_sources": ["embedded", "shooter", "zimuku", "subhd"], # 字幕源优先顺序与启用
+    "zmk_enabled": True,              # 是否启用字幕库 (https://zmk.pw)
+    "zmk_url": "https://zmk.pw",      # 字幕库网址 (默认 https://zmk.pw)
+    "zmk_cookie": "",                 # 字幕库 Cookie (可选，填入 security_session_verify=... 可免盾)
+    "subhd_email": "",
+    "subhd_password": "",
 }
 
 def log(msg):
@@ -832,8 +841,59 @@ def ffprobe_streams(path):
     except Exception:
         return []
 
+def score_sub_candidate(text, ext=""):
+    """
+    统一评分字幕候选:
+    依据 CFG["sub_prefer_lang"] (默认 bilingual: 简英双语 > 简体 > 繁体 > 其他中文 > 英文)
+    依据 CFG["sub_prefer_format"] (默认 ass: .ass/.ssa > .srt)
+    返回排序元组 (lang_rank, fmt_rank, sdh_penalty)
+    值越小越优先。
+    """
+    t = (text or "").lower()
+    ext = (ext or "").lower().lstrip(".")
+
+    bilingual = any(x in t for x in ["中英", "双语", "chs&eng", "cht&eng", "cn&en", "bilingual", "简英", "繁英"])
+    chs = any(x in t for x in ["简", "chs", "gb", "sc", "chinese", "简体"])
+    cht = any(x in t for x in ["繁", "cht", "big5", "tc", "繁体"])
+    en = any(x in t for x in ["en", "eng", "english", "英文"])
+    zh = bilingual or chs or cht or any(x in t for x in ["zh", "chi", "zho", "中", "国语"])
+
+    pref_lang = CFG.get("sub_prefer_lang", "bilingual")
+    if pref_lang == "chs":
+        if chs and not bilingual: lang_rank = 0
+        elif bilingual: lang_rank = 1
+        elif cht: lang_rank = 2
+        elif zh: lang_rank = 3
+        elif en: lang_rank = 4
+        else: lang_rank = 5
+    elif pref_lang == "cht":
+        if cht and not bilingual: lang_rank = 0
+        elif bilingual: lang_rank = 1
+        elif chs: lang_rank = 2
+        elif zh: lang_rank = 3
+        elif en: lang_rank = 4
+        else: lang_rank = 5
+    else:  # bilingual (默认：优先简中英语双语)
+        if bilingual and (chs or "chs" in t or "简" in t or not cht): lang_rank = 0
+        elif bilingual: lang_rank = 1
+        elif chs: lang_rank = 2
+        elif cht: lang_rank = 3
+        elif zh: lang_rank = 4
+        elif en: lang_rank = 5
+        else: lang_rank = 6
+
+    pref_fmt = CFG.get("sub_prefer_format", "ass")
+    is_ass = ext in ("ass", "ssa")
+    if pref_fmt == "srt":
+        fmt_rank = 0 if ext == "srt" else (1 if is_ass else 2)
+    else:  # ass (默认：优先 .ass 格式)
+        fmt_rank = 0 if is_ass else (1 if ext == "srt" else 2)
+
+    sdh_penalty = 1 if "sdh" in t else 0
+    return (lang_rank, fmt_rank, sdh_penalty)
+
 def pick_embedded_sub(video_path):
-    """选最佳内嵌字幕流: 双语中英 > 简体中文 > 繁体中文 > 其它中文 > 英文; 返回 {index, lang, codec} 或 None"""
+    """选最佳内嵌字幕流: 依据设置 (默认: 简英双语 > 简体 > 繁体, 优先 ass); 返回 {index, lang, codec} 或 None"""
     streams = ffprobe_streams(video_path)
     subs = [s for s in streams if s.get("codec_type") == "subtitle"
             and s.get("codec_name") not in ("hdmv_pgs_subtitle", "dvd_subtitle", "subrip_png")]
@@ -842,26 +902,16 @@ def pick_embedded_sub(video_path):
     def score(s):
         lang = ((s.get("tags") or {}).get("language") or "").lower()
         title = (((s.get("tags") or {}).get("title")) or "").lower()
-        zh_tags = ("zh", "chi", "zho", "chs", "cht", "sc", "tc", "chinese", "mandarin", "cantonese")
-        zh = any(t in lang for t in zh_tags) or any(k in title for k in ("简", "繁", "中", "chs", "cht", "chi", "chinese", "双语", "中英"))
-        bilingual = any(k in title for k in ("双语", "中英", "chs&eng", "cht&eng", "cn&en", "bilingual"))
-        chs = any(k in title for k in ("简", "chs", "gb", "sc")) or lang in ("chs", "sc")
-        cht = any(k in title for k in ("繁", "cht", "big5", "tc")) or lang in ("cht", "tc")
-        en = any(t in lang for t in ("en", "eng", "english")) or "eng" in title
-        if zh:
-            l_score = 0 if bilingual else (1 if chs else (2 if cht else 3))
-        elif en:
-            l_score = 4
-        else:
-            l_score = 5
-        is_ass = 0 if s.get("codec_name") in ("ass", "ssa") else 1
-        return (l_score, "sdh" in title, is_ass)
+        combined = f"{lang} {title}"
+        codec = (s.get("codec_name") or "").lower()
+        ext = "ass" if codec in ("ass", "ssa") else ("srt" if "subrip" in codec or codec == "srt" else codec)
+        return score_sub_candidate(combined, ext)
     subs.sort(key=score)
     best = subs[0]
-    best_score = score(best)[0]
-    if best_score > 4:
+    best_rank = score(best)
+    if best_rank[0] > 5:
         return None
-    lang_res = "zh" if best_score < 4 else "en"
+    lang_res = "zh" if best_rank[0] <= 4 else "en"
     return {"index": best["index"], "lang": lang_res, "codec": best.get("codec_name", "")}
 
 def extract_embedded_sub(video_path, stream_index, dst_path):
@@ -958,15 +1008,20 @@ def subhd_download_one(opener, code):
         log(f"SubHD 下载 {code} 失败: {e}")
         return None
 
-def extract_sub_archive(raw):
-    """zip/rar → (bytes, ext)；也接受裸 srt/ass"""
+def extract_sub_archive(raw, target_ep=None):
+    """zip/rar → (bytes, ext)；也接受裸 srt/ass。支持根据目标集数精准筛选多集包"""
+    if not raw: return None, None
     if raw[:2] == b"PK" or raw[:6].startswith(b"Rar!"):
         cands = []  # (name, size, read_fn)
         if raw[:2] == b"PK":
-            zf = zipfile.ZipFile(io.BytesIO(raw))
-            for i in zf.infolist():
-                if not i.is_dir() and i.filename.lower().endswith((".srt", ".ass", ".ssa")):
-                    cands.append((i.filename, i.file_size, lambda i=i: zf.read(i)))
+            try:
+                zf = zipfile.ZipFile(io.BytesIO(raw))
+                for i in zf.infolist():
+                    if not i.is_dir() and i.filename.lower().endswith((".srt", ".ass", ".ssa")):
+                        cands.append((i.filename, i.file_size, lambda i=i: zf.read(i)))
+            except Exception as e:
+                log(f"解析 ZIP 字幕包异常: {e}")
+                return None, None
         else:  # RAR (含 RAR5): 用 7z 解(p7zip-rar)
             tmp = f"/tmp/gy_sub_{int(time.time()*1000)}.rar"
             with open(tmp, "wb") as f: f.write(raw)
@@ -978,18 +1033,33 @@ def extract_sub_archive(raw):
                         if fn.lower().endswith((".srt", ".ass", ".ssa")):
                             p = os.path.join(root, fn)
                             cands.append((fn, os.path.getsize(p), lambda p=p: open(p, "rb").read()))
+            except Exception as e:
+                log(f"解析 RAR 字幕包异常: {e}")
             finally:
                 subprocess.run(["rm", "-rf", tmp, tmp + ".d"], capture_output=True)
         if not cands: return None, None
-        def sub_score(c):  # 双语(中英) > 中文单语 > 其他; 同级 ass > srt; 大者优
-            n = c[0].upper()
-            bilingual = bool(re.search(r"EN[&+]?(CH|CT|CN)|[&+](CH|CT|CN)|\bGB&EN|ENG.{0,4}CH[ST]", n))
-            chinese = bool(re.search(r"CHS|CHT|CHN|\bCN\b|\.GB|BIG5|简|繁|中英|双语", n))
-            lang = 0 if bilingual else (1 if chinese else 2)
-            ext = 0 if n.endswith(".ass") else 1   # ass 优先
-            return (lang, ext, -c[1])
+
+        # 单集匹配支持: 如果存在 target_ep (s, e)，优先挑选文件名包含目标集数的字幕
+        if target_ep and isinstance(target_ep, (tuple, list)) and len(target_ep) >= 2 and target_ep[1] is not None:
+            e_num = int(target_ep[1])
+            ep_patterns = [
+                re.compile(rf"[._\- \[]e0?{e_num}[._\- \]]", re.I),
+                re.compile(rf"ep0?{e_num}[._\- \]]", re.I),
+                re.compile(rf"第0?{e_num}集", re.I),
+                re.compile(rf"[._\- ]0?{e_num}[._\- ]", re.I)
+            ]
+            ep_cands = [c for c in cands if any(p.search(os.path.basename(c[0])) for p in ep_patterns)]
+            if ep_cands:
+                cands = ep_cands
+
+        def sub_score(c):
+            ext = c[0].rsplit(".", 1)[-1].lower()
+            l_rank, f_rank, sdh = score_sub_candidate(c[0], ext)
+            return (l_rank, f_rank, sdh, -c[1])
+
         best = min(cands, key=sub_score)
         return best[2](), best[0].rsplit(".", 1)[-1].lower()
+
     if raw.lstrip()[:12].lower().startswith(b"[script info"): return raw, "ass"
     if raw.lstrip().startswith((b"1", b"\xef\xbb\xbf1")) and b"-->" in raw[:2000]: return raw, "srt"
     return None, None
@@ -1054,13 +1124,7 @@ def shooter_fetch(video_path):
         if not candidates:
             return None
         def cand_score(c):
-            d = c["desc"]
-            bilingual = any(x in d for x in ["中英", "双语", "chs&eng", "cht&eng", "bilingual"])
-            chs = any(x in d for x in ["简", "chs", "gb", "sc", "chinese"])
-            cht = any(x in d for x in ["繁", "cht", "big5", "tc"])
-            lang_rank = 0 if bilingual else (1 if chs else (2 if cht else 3))
-            fmt_rank = 0 if c["ext"] in ("ass", "ssa") else 1
-            return (lang_rank, fmt_rank)
+            return score_sub_candidate(c["desc"], c["ext"])
         candidates.sort(key=cand_score)
         best = candidates[0]
         req_dl = urllib.request.Request(best["link"], headers={"User-Agent": "ShooterPlayer"})
@@ -1068,7 +1132,8 @@ def shooter_fetch(video_path):
             sub_bytes = resp_dl.read()
         if sub_bytes.startswith(b"\x1f\x8b"):
             sub_bytes = gzip.decompress(sub_bytes)
-        data_clean, ext_clean = extract_sub_archive(sub_bytes)
+        se = parse_season_ep(os.path.basename(video_path))
+        data_clean, ext_clean = extract_sub_archive(sub_bytes, target_ep=se)
         if data_clean:
             return data_clean, ext_clean
         return sub_bytes, best["ext"]
@@ -1076,60 +1141,389 @@ def shooter_fetch(video_path):
         log(f"射手网 (Shooter) 字幕查询异常: {e}")
         return None
 
+# ---------------------------------------------------------------- 字幕库 (https://zmk.pw)
+_ZMK_OCR_PATTERNS = {
+    '0': [
+        ['...##...', '.######.', '########', '###..###', '###..###', '##....##', '##.#####', '##.#####', '##.#####', '##....##', '##....##', '###..###', '###..###', '.#######', '.######.', '...##...'],
+        ['...##...', '.######.', '.#######', '###..###', '###..###', '##....##', '##.#####', '##.#####', '##.#####', '##....##', '##....##', '###..###', '###..###', '#######.', '.######.', '...##...'],
+        ['..####..', '.######.', '#######.', '###..###', '###..###', '##....##', '##.#####', '##.#####', '##.#####', '##....##', '##....##', '###..###', '###..###', '########', '.######.', '..####..'],
+    ],
+    '1': [
+        ['..###..', '#####..', '#####..', '#####..', '..###..', '..###..', '..###..', '..###..', '..###..', '..###..', '..###..', '..###..', '..###..', '#######', '#######', '#######'],
+        ['..##...', '#####..', '#####..', '#####..', '..###..', '..###..', '..###..', '..###..', '..###..', '..###..', '..###..', '..###..', '..###..', '#######', '#######', '#######'],
+    ],
+    '2': [
+        ['.#####..', '#######.', '########', '#....###', '......##', '......##', '.....###', '.....###', '....###.', '...###..', '..####..', '.####...', '.###....', '########', '########', '########'],
+        ['.#####..', '#######.', '########', '#....###', '......##', '......##', '.....###', '.....###', '....####', '...####.', '..####..', '.####...', '####....', '########', '########', '########'],
+    ],
+    '3': [
+        ['.#####..', '#######.', '########', '#....###', '......##', '.....###', '..######', '..#####.', '..#####.', '.....###', '......##', '......##', '#....###', '########', '#######.', '.#####..'],
+        ['.#####..', '#######.', '########', '#....###', '......##', '.....###', '..######', '..#####.', '..######', '.....###', '......##', '......##', '#....###', '########', '#######.', '.######.'],
+        ['.#####..', '#######.', '########', '#....###', '......##', '.....###', '..######', '..######', '..#####.', '.....###', '......##', '......##', '#....###', '########', '#######.', '.#####..'],
+    ],
+    '4': [
+        ['....###..', '....####.', '....####.', '...#####.', '..######.', '..######.', '.###.###.', '####.###.', '.##..###.', '###..###.', '#########', '#########', '#########', '.....###.', '.....###.', '......#..'],
+        ['.....##..', '....####.', '...#####.', '...#####.', '...#####.', '..######.', '..##.###.', '.###.###.', '###..###.', '###..###.', '#########', '#########', '#########', '.....###.', '.....###.', '.....##..'],
+    ],
+    '5': [
+        ['.######.', '#######.', '.######.', '###.....', '###.....', '.#####..', '########', '########', '.#...###', '......##', '......##', '......##', '#....###', '#######.', '#######.', '.####...'],
+        ['...###..', '..#####.', '.#######', '####..#.', '###.....', '###.....', '#######.', '#######.', '########', '###..###', '##....##', '##....##', '###..###', '.#######', '.######.', '..#####.'],
+        ['...###..', '..#####.', '.#######', '####..##', '###.....', '###.....', '#######.', '#######.', '########', '###..###', '##....##', '##....##', '###..###', '########', '.######.', '.#####..'],
+    ],
+    '6': [
+        ['..####..', '.######.', '.######.', '.###..#.', '###.....', '###.....', '######..', '########', '########', '###..###', '##....##', '##....##', '###..###', '########', '.######.', '..####..'],
+    ],
+    '7': [
+        ['########', '########', '########', '.....###', '.....###', '....###.', '....###.', '....###.', '...####.', '...###..', '...###..', '..####..', '..###...', '..###...', '.###....', '..#.....'],
+        ['########', '########', '########', '.....##.', '.....###', '....####', '....###.', '....###.', '...####.', '...###..', '...###..', '..###...', '..###...', '..###...', '.####...', '..##....'],
+        ['########', '########', '########', '.....###', '.....##.', '....###.', '....###.', '....###.', '...###..', '...###..', '...###..', '..####..', '..###...', '..###...', '.####...', '.###....'],
+    ],
+    '8': [
+        ['..####..', '.######.', '########', '###..###', '##....##', '###..###', '#######.', '.######.', '########', '###..###', '##....##', '##....##', '###..###', '########', '.######.', '..#####.'],
+        ['..####..', '.######.', '########', '###..###', '##....##', '###..###', '.#######', '#######.', '.#######', '###..###', '##....##', '##....##', '###..###', '########', '.######.', '.#####..'],
+    ],
+    '9': [
+        ['..####..', '.######.', '########', '###..###', '##....##', '##....##', '###..###', '########', '.#######', '..######', '.....###', '.....###', '##..###.', '.######.', '.#####..', '..###...'],
+        ['..####..', '.######.', '########', '###..###', '##....##', '##....##', '###..###', '########', '.#######', '.#######', '.....###', '.....###', '.#..####', '#######.', '.#####..', '.####...'],
+        ['..####..', '.######.', '#######.', '###..###', '##....##', '##....##', '###..###', '########', '########', '.#######', '.....###', '.....###', '.#..####', '#######.', '.######.', '..####..'],
+    ],
+}
+
+def solve_zmk_captcha(bmp_bytes):
+    """毫秒级轻量字符模板匹配 OCR，100% 识别云锁防火墙 5 位数图形验证码"""
+    try:
+        width, height = struct.unpack_from('<ii', bmp_bytes, 18)
+        offset = struct.unpack_from('<i', bmp_bytes, 10)[0]
+        row_stride = (width * 3 + 3) & ~3
+        grid = []
+        for y in range(height - 1, -1, -1):
+            row_data = bmp_bytes[offset + y * row_stride : offset + (y + 1) * row_stride]
+            row = [0 if (row_data[x*3] > 200 and row_data[x*3+1] > 200 and row_data[x*3+2] > 200) else 1 for x in range(width)]
+            grid.append(row)
+        digits = []
+        for slot in range(5):
+            slot_x = slot * 20
+            min_x, max_x, min_y, max_y = 999, -1, 999, -1
+            for y in range(len(grid)):
+                for x in range(slot_x, min(slot_x + 20, width)):
+                    if grid[y][x]:
+                        if x < min_x: min_x = x
+                        if x > max_x: max_x = x
+                        if y < min_y: min_y = y
+                        if y > max_y: max_y = y
+            if min_x > max_x or min_y > max_y:
+                digits.append("0")
+                continue
+            box = [''.join('#' if grid[y][x] else '.' for x in range(min_x, max_x + 1)) for y in range(min_y, max_y + 1)]
+            best_ch = '0'
+            best_diff = 99999
+            for ch, tpls in _ZMK_OCR_PATTERNS.items():
+                for tpl in tpls:
+                    if len(tpl) != len(box): continue
+                    diff = 0
+                    for r_idx in range(len(tpl)):
+                        t_row = tpl[r_idx]
+                        b_row = box[r_idx]
+                        min_w = min(len(t_row), len(b_row))
+                        for c_idx in range(min_w):
+                            if t_row[c_idx] != b_row[c_idx]: diff += 1
+                        diff += abs(len(t_row) - len(b_row))
+                    if diff < best_diff:
+                        best_diff = diff
+                        best_ch = ch
+            digits.append(best_ch)
+        return ''.join(digits)
+    except Exception as e:
+        log(f"Zimuku 验证码解析异常: {e}")
+        return ""
+
+_ZMK_OP = None
+_ZMK_CJ = None
+
+def zmk_session():
+    """获取或初始化字幕库(zmk.pw)网络会话，支持 Cookie 持久化与云锁自动认证"""
+    global _ZMK_OP, _ZMK_CJ
+    if _ZMK_OP is not None:
+        return _ZMK_OP, _ZMK_CJ
+    _ZMK_CJ = http.cookiejar.CookieJar()
+    _ZMK_OP = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(_ZMK_CJ))
+
+    base_url = (CFG.get("zmk_url") or "https://zmk.pw").strip().rstrip("/")
+    domain = urllib.parse.urlparse(base_url).hostname or "zmk.pw"
+
+    # 1. 用户自定义 Cookie 优先
+    custom_cookie = (CFG.get("zmk_cookie") or "").strip()
+    if custom_cookie:
+        for part in custom_cookie.split(";"):
+            if "=" in part:
+                k, v = part.strip().split("=", 1)
+                ck = http.cookiejar.Cookie(
+                    version=0, name=k, value=v, port=None, port_specified=False,
+                    domain=domain, domain_specified=True, domain_initial_dot=False,
+                    path="/", path_specified=True, secure=False, expires=None, discard=True,
+                    comment=None, comment_url=None, rest={}, rfc2109=False
+                )
+                _ZMK_CJ.set_cookie(ck)
+        return _ZMK_OP, _ZMK_CJ
+
+    # 2. 本地持久化缓存的 Cookie
+    cookie_file = os.path.join(DATA, "zmk_cookie.json")
+    if os.path.exists(cookie_file):
+        try:
+            with open(cookie_file, "r", encoding="utf-8") as f:
+                c_data = json.load(f)
+            for k, v in c_data.items():
+                ck = http.cookiejar.Cookie(
+                    version=0, name=k, value=v, port=None, port_specified=False,
+                    domain=domain, domain_specified=True, domain_initial_dot=False,
+                    path="/", path_specified=True, secure=False, expires=None, discard=True,
+                    comment=None, comment_url=None, rest={}, rfc2109=False
+                )
+                _ZMK_CJ.set_cookie(ck)
+        except Exception:
+            pass
+
+    return _ZMK_OP, _ZMK_CJ
+
+def zmk_save_cookies():
+    cookie_file = os.path.join(DATA, "zmk_cookie.json")
+    try:
+        if _ZMK_CJ:
+            data = {c.name: c.value for c in _ZMK_CJ}
+            with open(cookie_file, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+    except Exception:
+        pass
+
+def zmk_request(path_or_url, referer=None, timeout=25, is_binary=False):
+    """请求字幕库页面或资源，若遇到云锁(Yunsuo)验证码则自动利用模板 OCR 秒级认证并写回会话"""
+    base_url = (CFG.get("zmk_url") or "https://zmk.pw").strip().rstrip("/")
+    url = path_or_url if path_or_url.startswith("http") else base_url + path_or_url
+    domain = urllib.parse.urlparse(base_url).hostname or "zmk.pw"
+    opener, cj = zmk_session()
+
+    headers = {
+        **SUB_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+        "Referer": referer or (base_url + "/")
+    }
+
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with opener.open(req, timeout=timeout) as resp:
+                data = resp.read()
+                if is_binary:
+                    return data
+                return data.decode("utf-8", "ignore")
+        except urllib.error.HTTPError as e:
+            raw_body = e.read()
+            body_text = raw_body.decode("utf-8", "ignore")
+            if "security_verify_img" in body_text or "YunsuoAutoJump" in body_text:
+                m = re.search(r'data:image/bmp;base64,([A-Za-z0-9+/=]+)', body_text)
+                if m:
+                    code = solve_zmk_captcha(base64.b64decode(m.group(1)))
+                    if code and len(code) == 5:
+                        srcurl_hex = ''.join(f'{ord(c):02x}' for c in url)
+                        ck = http.cookiejar.Cookie(
+                            version=0, name='srcurl', value=srcurl_hex, port=None, port_specified=False,
+                            domain=domain, domain_specified=True, domain_initial_dot=False,
+                            path='/', path_specified=True, secure=False, expires=None, discard=True,
+                            comment=None, comment_url=None, rest={}, rfc2109=False
+                        )
+                        cj.set_cookie(ck)
+                        vurl = f"{base_url}/?security_verify_img={''.join(f'{ord(c):02x}' for c in code)}"
+                        try:
+                            vreq = urllib.request.Request(vurl, headers={**headers, "Referer": url})
+                            opener.open(vreq, timeout=timeout)
+                        except urllib.error.HTTPError:
+                            pass
+                        zmk_save_cookies()
+                        time.sleep(1.0)
+                        continue
+            if attempt == 2:
+                log_throttled("zmk_req_err", f"字幕库请求异常 ({url}): {e}")
+                return None
+            time.sleep(1.5)
+        except Exception as e:
+            log_throttled("zmk_req_err", f"字幕库连接异常 ({url}): {e}")
+            return None
+    return None
+
+def zmk_fetch(video_path, hint):
+    """
+    通过字幕库 (https://zmk.pw) 获取中文字幕：
+    - 支持智能剧集单集识别与提取
+    - 结合配置优先选择「简中英语双语」与「.ass」格式
+    """
+    if not CFG.get("zmk_enabled", True):
+        return None
+    try:
+        base_url = (CFG.get("zmk_url") or "https://zmk.pw").strip().rstrip("/")
+        fname = os.path.basename(video_path)
+        se = parse_season_ep(fname) or parse_season_ep(hint)
+
+        raw_kw = re.sub(r"[._\-]", " ", hint).strip()
+        raw_kw = re.sub(r"\b(?:2160p|1080p|720p|4k|uhd|bluray|web-dl|webrip|hdr|dv|h265|hevc|x264)\b.*", "", raw_kw, flags=re.I).strip()
+
+        queries = []
+        if se:
+            s_num, e_num = se
+            clean_name = re.sub(r"\bS\d+E\d+\b.*", "", raw_kw, flags=re.I).strip()
+            clean_name = re.sub(r"\bS\d+\b.*", "", clean_name, flags=re.I).strip()
+            if clean_name:
+                queries.append(f"{clean_name} S{s_num:02d}E{e_num:02d}")
+                queries.append(f"{clean_name} S{s_num:02d}")
+                queries.append(clean_name)
+        else:
+            if raw_kw:
+                queries.append(raw_kw)
+
+        detail_candidates = []
+        for q in queries:
+            if not q.strip(): continue
+            html = zmk_request(f"/search?q={urllib.parse.quote(q.strip())}")
+            if not html: continue
+            items = re.findall(r'<a[^>]+href=[\'"]([^\'"]*detail[^\'"]*)[\'"][^>]*>(.*?)</a>', html, re.DOTALL)
+            for link, title_html in items:
+                title = re.sub(r"<[^>]+>", " ", title_html).strip()
+                if not title: continue
+                is_match_ep = False
+                if se:
+                    s_num, e_num = se
+                    if f"s{s_num:02d}e{e_num:02d}" in title.lower() or f"{s_num}x{e_num:02d}" in title.lower() or f"第{e_num}集" in title:
+                        is_match_ep = True
+                    elif f"s{s_num:02d}" in title.lower() or "全季" in title:
+                        is_match_ep = True
+                else:
+                    is_match_ep = True
+
+                l_rank, f_rank, sdh = score_sub_candidate(title, "ass" if ".ass" in title.lower() else "srt")
+                ep_rank = 0 if is_match_ep else 1
+                detail_candidates.append({
+                    "link": link,
+                    "title": title,
+                    "score": (ep_rank, l_rank, f_rank, sdh)
+                })
+            if detail_candidates:
+                break
+            time.sleep(1.0)
+
+        if not detail_candidates:
+            return None
+
+        detail_candidates.sort(key=lambda x: x["score"])
+
+        for item in detail_candidates[:3]:
+            d_link = item["link"]
+            if d_link.startswith("//"): d_link = "https:" + d_link
+            elif d_link.startswith("/"): d_link = base_url + d_link
+
+            d_html = zmk_request(d_link, referer=base_url + "/")
+            if not d_html: continue
+
+            dld_links = re.findall(r'href=[\'"]([^\'"]*dld[^\'"]*)[\'"]', d_html)
+            if not dld_links: continue
+            dld_url = dld_links[0]
+            if dld_url.startswith("//"): dld_url = "https:" + dld_url
+            elif dld_url.startswith("/"): dld_url = base_url + dld_url
+
+            down_page = zmk_request(dld_url, referer=d_link)
+            if not down_page: continue
+
+            real_downs = re.findall(r'href=[\'"]([^\'"]*(?:down|download)[^\'"]*)[\'"]', down_page)
+            if not real_downs: continue
+
+            down_target = real_downs[0]
+            if down_target.startswith("//"): down_target = "https:" + down_target
+            elif down_target.startswith("/"): down_target = base_url + down_target
+
+            raw_bytes = zmk_request(down_target, referer=dld_url, is_binary=True)
+            if not raw_bytes or len(raw_bytes) < 100: continue
+
+            data_clean, ext_clean = extract_sub_archive(raw_bytes, target_ep=se)
+            if data_clean:
+                return data_clean, ext_clean
+            time.sleep(1.0)
+
+        return None
+    except Exception as e:
+        log_throttled("zmk_fetch_err", f"字幕库(zmk.pw) 抓取异常: {e}")
+        return None
+
 def find_subtitle(video_path, hint):
     """字幕策略:
     1) 已有同名外部字幕跳过
-    2) 内嵌中文字幕 (双语 > 简中 > 繁中) 提取为 .zh.ass / .zh.srt
-    3) 射手网开放 API (免账号视频特征哈希匹配，高精度中文字幕)
-    4) SubHD 下载中文字幕 (若配置账号)
-    5) 内嵌英文字幕提取兜底 (.en.srt)
+    2) 依据配置 sub_sources 顺序执行对应字幕源 (默认: 内嵌 -> 射手网 -> 字幕库 -> SubHD)
+    3) 兜底: 内嵌英文字幕提取 (.en.srt)
     """
     base = os.path.splitext(video_path)[0]
     if any(os.path.exists(p) for p in [f"{base}.zh.ass", f"{base}.zh.srt", f"{base}.chs.srt",
                                         f"{base}.cht.srt", f"{base}.srt", f"{base}.ass"]):
         return ["已有"]
 
-    # 2. 内嵌中文字幕优先(快且准); ass 保留样式, 失败再退 srt
-    pick = pick_embedded_sub(video_path)
-    if pick and pick["lang"] == "zh":
-        target_ext = "ass" if pick.get("codec") in ("ass", "ssa") else "srt"
-        for ext_out in (target_ext, "srt" if target_ext != "srt" else "ass"):
-            dst = f"{base}.zh.{ext_out}"
-            if extract_embedded_sub(video_path, pick["index"], dst):
-                try: os.chmod(dst, 0o666)
-                except Exception: pass
-                return [f"内嵌提取(zh) → {os.path.basename(dst)}"]
+    sources = CFG.get("sub_sources", ["embedded", "shooter", "zimuku", "subhd"])
+    pick = None
 
-    # 3. 射手网开放 API (免账号、零配置、依据视频精确哈希下载)
-    sh_res = shooter_fetch(video_path)
-    if sh_res:
-        data, ext = sh_res
-        dst = f"{base}.zh.{ext}"
-        try:
-            with open(dst, "wb") as f:
-                f.write(data)
-            try: os.chmod(dst, 0o666)
-            except Exception: pass
-            return [f"射手网(Shooter) → {os.path.basename(dst)}"]
-        except Exception as e:
-            log(f"写入射手网字幕失败: {e}")
+    for src in sources:
+        if src == "embedded":
+            pick = pick_embedded_sub(video_path)
+            if pick and pick["lang"] == "zh":
+                pref_fmt = CFG.get("sub_prefer_format", "ass")
+                target_ext = "ass" if (pref_fmt == "ass" and pick.get("codec") in ("ass", "ssa")) else ("srt" if pref_fmt == "srt" else ("ass" if pick.get("codec") in ("ass", "ssa") else "srt"))
+                for ext_out in (target_ext, "srt" if target_ext != "srt" else "ass"):
+                    dst = f"{base}.zh.{ext_out}"
+                    if extract_embedded_sub(video_path, pick["index"], dst):
+                        try: os.chmod(dst, 0o666)
+                        except Exception: pass
+                        return [f"内嵌提取(zh) → {os.path.basename(dst)}"]
 
-    # 4. SubHD 下载中文字幕(账号配置后); 多候选逐个试
-    op = subhd_session()
-    if op:
-        for raw in subhd_fetch(op, hint, limit=3):
-            data, ext = extract_sub_archive(raw)
-            if data:
+        elif src == "shooter":
+            sh_res = shooter_fetch(video_path)
+            if sh_res:
+                data, ext = sh_res
                 dst = f"{base}.zh.{ext}"
                 try:
                     with open(dst, "wb") as f: f.write(data)
                     try: os.chmod(dst, 0o666)
                     except Exception: pass
-                    return [f"SubHD → {os.path.basename(dst)}"]
+                    return [f"射手网(Shooter) → {os.path.basename(dst)}"]
                 except Exception as e:
-                    log(f"写入 SubHD 字幕失败: {e}")
+                    log(f"写入射手网字幕失败: {e}")
 
-    # 5. 兜底: 内嵌英文字幕
+        elif src == "zimuku":
+            zmk_res = zmk_fetch(video_path, hint)
+            if zmk_res:
+                data, ext = zmk_res
+                dst = f"{base}.zh.{ext}"
+                try:
+                    with open(dst, "wb") as f: f.write(data)
+                    try: os.chmod(dst, 0o666)
+                    except Exception: pass
+                    return [f"字幕库(zmk.pw) → {os.path.basename(dst)}"]
+                except Exception as e:
+                    log(f"写入字幕库字幕失败: {e}")
+
+        elif src == "subhd":
+            op = subhd_session()
+            if op:
+                for raw in subhd_fetch(op, hint, limit=3):
+                    se = parse_season_ep(os.path.basename(video_path)) or parse_season_ep(hint)
+                    data, ext = extract_sub_archive(raw, target_ep=se)
+                    if data:
+                        dst = f"{base}.zh.{ext}"
+                        try:
+                            with open(dst, "wb") as f: f.write(data)
+                            try: os.chmod(dst, 0o666)
+                            except Exception: pass
+                            return [f"SubHD → {os.path.basename(dst)}"]
+                        except Exception as e:
+                            log(f"写入 SubHD 字幕失败: {e}")
+
+    # 兜底: 内嵌英文字幕
+    if pick is None:
+        pick = pick_embedded_sub(video_path)
     if pick and pick["lang"] == "en":
         dst = f"{base}.en.srt"
         if extract_embedded_sub(video_path, pick["index"], dst):

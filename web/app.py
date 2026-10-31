@@ -23,6 +23,9 @@ CONFIG_KEYS = ["batch_size", "batch_interval_hours", "backfill_enabled",
                "quality_fallback", "prefer_format", "allow_format",
                "size_min_gb", "size_max_gb", "prefer_codec", "prefer_source", "hdr_prefer",
                "wanted_lang",
+               # 字幕源与抓取偏好
+               "sub_prefer_lang", "sub_prefer_format", "sub_sources",
+               "zmk_enabled", "zmk_url", "zmk_cookie", "subhd_email", "subhd_password",
                # 服务与依赖配置
                "jackett_url", "jackett_apikey", "jackett_config"]
 
@@ -669,6 +672,22 @@ class H(BaseHTTPRequestHandler):
                         if k == "media_root" and v and not v.startswith("/") and not (len(v) > 1 and v[1] == ":"):
                             v = "/" + v
                         if not v: continue
+                    elif k == "sub_prefer_lang":
+                        v = str(v).strip().lower()
+                        if v not in ("bilingual", "chs", "cht"): v = "bilingual"
+                    elif k == "sub_prefer_format":
+                        v = str(v).strip().lower()
+                        if v not in ("ass", "srt"): v = "ass"
+                    elif k == "sub_sources":
+                        if isinstance(v, str):
+                            v = [x.strip().lower() for x in v.split(",") if x.strip()]
+                        else:
+                            v = [str(x).strip().lower() for x in (v or []) if str(x).strip()]
+                        v = [x for x in v if x in ("embedded", "shooter", "zimuku", "subhd")]
+                    elif k == "zmk_enabled":
+                        v = bool(v)
+                    elif k in ("zmk_url", "zmk_cookie", "subhd_email", "subhd_password"):
+                        v = str(v or "").strip()
                     updates[k] = v
                 g.save_cfg(updates)
                 global _HEALTH_CACHE
