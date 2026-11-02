@@ -448,6 +448,40 @@ def async_run(args, tag):
             f.write(line + "\n" + ("-" * 60) + "\n")
     threading.Thread(target=worker, daemon=True).start()
 
+_LAST_LOGIN_CHECK = 0
+_LAST_LOGIN_RESULT = False
+
+def check_login_cached():
+    global _LAST_LOGIN_CHECK, _LAST_LOGIN_RESULT
+    now = time.time()
+    if now - _LAST_LOGIN_CHECK < 5:
+        return _LAST_LOGIN_RESULT
+    _LAST_LOGIN_CHECK = now
+    _LAST_LOGIN_RESULT = g.gy_is_logged_in()
+    return _LAST_LOGIN_RESULT
+
+def sanitize_waiting(st):
+    """若云盘已登录，自动将历史残留的'未登录/登录态已失效'状态实时替换为就绪/重试状态，并触发后台提交"""
+    wt = st.get("waiting", {})
+    if not wt: return False
+    logged_in = check_login_cached()
+    if not logged_in: return False
+    changed = False
+    for k, v in list(wt.items()):
+        if isinstance(v, str):
+            if any(w in v for w in ("未登录", "登录态已失效")):
+                wt[k] = "登录已恢复，等待后台提交..."
+                changed = True
+        elif isinstance(v, dict):
+            for ep, msg in list(v.items()):
+                if isinstance(msg, str) and any(w in msg for w in ("未登录", "登录态已失效")):
+                    v[ep] = "登录已恢复，等待后台提交..."
+                    changed = True
+    if changed:
+        g.save_state(st)
+        async_run(["run", "--force"], "auto retry waiting after login restored")
+    return changed
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
@@ -470,6 +504,7 @@ class H(BaseHTTPRequestHandler):
                 return self._file("index.html", "text/html; charset=utf-8")
             if self.path == "/api/wishes":
                 st = g.state()
+                sanitize_waiting(st)
                 wl = wishes()
                 # 补充每条心愿的进行中任务信息与等待状态
                 for k, w in wl.items():
@@ -491,7 +526,9 @@ class H(BaseHTTPRequestHandler):
                 d["_last_search"] = st.get("last_search")
                 return self._json(200, d)
             if self.path == "/api/waiting":
-                return self._json(200, g.state().get("waiting", {}))
+                st = g.state()
+                sanitize_waiting(st)
+                return self._json(200, st.get("waiting", {}))
             if self.path == "/api/tasks":
                 st = g.state()
                 tasks = []
@@ -706,9 +743,50 @@ class H(BaseHTTPRequestHandler):
             elif self.path == "/api/rmshow":
                 rc, out = run_script(["rmshow", body["name"]])
                 return self._json(200, {"rc": rc, "out": out.strip()})
+            elif self.path == "/api/waiting/delete":
+                name = (body.get("name") or "").strip()
+                if not name:
+                    return self._json(400, {"error": "name required"})
+                st = g.state()
+                wt = st.get("waiting", {})
+                removed = False
+                if name in wt:
+                    wt.pop(name, None)
+                    removed = True
+                else:
+                    for k in list(wt.keys()):
+                        if g.show_key(k) == g.show_key(name):
+                            wt.pop(k, None)
+                            removed = True
+                if removed:
+                    g.save_state(st)
+                    g.log(f"已从排队中移除: {name}")
+                    return self._json(200, {"ok": True, "msg": f"已从排队列表中移除 {name}"})
+                return self._json(404, {"error": f"排队项 {name} 不存在"})
+            elif self.path == "/api/waiting/retry":
+                name = (body.get("name") or "").strip()
+                st = g.state()
+                wt = st.get("waiting", {})
+                target_key = None
+                if name in wt:
+                    target_key = name
+                else:
+                    for k in wt:
+                        if g.show_key(k) == g.show_key(name):
+                            target_key = k
+                            break
+                if target_key:
+                    val = wt[target_key]
+                    if isinstance(val, dict):
+                        for ep in val: val[ep] = "重新提交中..."
+                    else:
+                        wt[target_key] = "重新提交中..."
+                    g.save_state(st)
+                async_run(["run", "--force"], f"manual retry waiting: {name or 'all'}")
+                return self._json(200, {"ok": True, "msg": f"已触发重新提交 {name or '全部'}".strip()})
             elif self.path == "/api/run":         # 手动触发主循环
-                async_run(["run"], "manual run")
-                return self._json(200, {"ok": True, "msg": "已触发 run"})
+                async_run(["run", "--force"], "manual run")
+                return self._json(200, {"ok": True, "msg": "已触发 run (强制搜索)"})
             elif self.path == "/api/poll":
                 async_run(["poll"], "manual poll")
                 return self._json(200, {"ok": True, "msg": "已触发 poll"})
@@ -739,7 +817,7 @@ if __name__ == "__main__":
         s.close()
     os.makedirs(os.path.join(DATA, "logs"), exist_ok=True)
 
-    # 启动后台推进轮询线程: 存在活跃任务时每 30 秒执行一次 gy_autodl poll (推进 cloud -> nas -> 字幕/完成)
+    # 启动后台推进轮询线程: 存在活跃任务时每 30 秒执行一次 gy_autodl poll; 登录态恢复时自动重试失败项
     def _bg_poll_worker():
         idle_counter = 0
         while True:
@@ -747,9 +825,16 @@ if __name__ == "__main__":
                 time.sleep(30)
                 st = g.state()
                 has_active = any(t.get("stage") in ("cloud", "nas") for t in st.get("tasks", {}).values())
+                has_recoverable = g.has_recoverable_waiting(st)
                 idle_counter += 1
+
+                # 若存在等待重试的排队项且云盘已登录，触发全量强制推进
+                if has_recoverable and check_login_cached():
+                    idle_counter = 0
+                    sanitize_waiting(st)
+                    run_script(["run", "--force"], timeout=180)
                 # 存在活跃任务每 30 秒执行；完全空闲时每 5 分钟 (10 次循环) 执行一次用于常规生命周期维护
-                if has_active or idle_counter >= 10:
+                elif has_active or idle_counter >= 10:
                     idle_counter = 0
                     run_script(["poll"], timeout=120)
             except Exception:

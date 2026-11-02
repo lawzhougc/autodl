@@ -211,6 +211,28 @@ def gy_check_login():
         raise RuntimeError("光鸭云盘当前未登录或登录态已失效！请先打开 fnOS 应用中心的「光鸭网盘」，扫码登录后再试")
     return d
 
+def gy_is_logged_in():
+    """轻量检查光鸭云盘当前是否已登录，不抛异常返回 bool"""
+    try:
+        gy_check_login()
+        return True
+    except Exception:
+        return False
+
+def has_recoverable_waiting(st):
+    """判断等待列表中是否存在由于登录失效或暂时异常导致提交失败的项"""
+    wt = st.get("waiting", {})
+    if not wt: return False
+    for v in wt.values():
+        if isinstance(v, str):
+            if any(w in v for w in ("失败", "失效", "未登录", "重试")):
+                return True
+        elif isinstance(v, dict):
+            for sub_v in v.values():
+                if isinstance(sub_v, str) and any(w in sub_v for w in ("失败", "失效", "未登录", "重试")):
+                    return True
+    return False
+
 def gy_get(path, timeout=30):  return http_json(GY + path, timeout=timeout)
 def gy_post(path, body, timeout=60):
     return http_json(GY + path, json.dumps(body).encode(), {"Content-Type": "application/json"}, timeout)
@@ -2034,6 +2056,11 @@ def search_new_episodes(st, dry=False):
                                   "sub_hint": f"{sh['name']} S{last_s:02d}E{e:02d}",
                                   "added": time.time(), "stage": "cloud", "wanted": [(last_s, e)]}
                 if ih: st["processed"].append(ih)
+                # 成功提交后，立即清除 waiting 中针对该集的等待/失败记录
+                if name in st.get("waiting", {}) and isinstance(st["waiting"][name], dict):
+                    st["waiting"][name].pop(f"S{last_s:02d}E{e:02d}", None)
+                    if not st["waiting"][name]:
+                        st["waiting"].pop(name, None)
                 submitted += 1
                 event(f"已提交 {label} ← {r['title'][:60]} ({r['idx']}, {r['seeders']}seeds)")
                 time.sleep(2)
@@ -2127,6 +2154,9 @@ def search_due(st):
     """判断本轮是否该跑「搜新集」。返回 (是否该跑, 说明)"""
     if not st.get("last_search"):
         return True, "首次搜索"
+    # 若存在排队失败项且云盘登录态已恢复，立即重试无需等待24小时周期
+    if has_recoverable_waiting(st) and gy_is_logged_in():
+        return True, "检测到排队失败项且云盘登录已恢复，自动触发重试"
     gap_h = float(CFG.get("search_interval_hours", 24) or 0)
     if gap_h <= 0:
         return True, "每次循环都搜(间隔=0)"
@@ -2136,14 +2166,15 @@ def search_due(st):
     nxt = datetime.fromtimestamp(st["last_search"] + gap_h * 3600).strftime("%m-%d %H:%M")
     return False, f"距上次 {elapsed:.1f}h < {gap_h}h, 下次 {nxt}"
 
-def cycle(st, dry=False, search=True):
+def cycle(st, dry=False, search=True, force_search=False):
     # 云/NAS 推进不受搜索周期限制, 每轮都做
     phase_cloud(st)
     phase_nas(st)
     if search:
         due, why = search_due(st)
-        if due:
-            log(f"开始搜新集与电影({why})")
+        if force_search or due:
+            reason = "强制立即执行" if force_search else why
+            log(f"开始搜新集与电影({reason})")
             search_new_episodes(st, dry=dry)
             search_movies(st, dry=dry)
             if not dry:
@@ -2314,6 +2345,10 @@ def cmd_add(args):
             task_data.update({"show": name, "season": int(m.group(1)), "ep": [int(m.group(1)), int(m.group(2))], "wanted": [(int(m.group(1)), int(m.group(2)))]})
         st["tasks"][k] = task_data
         if ih: st["processed"].append(ih)
+        if name in st.get("waiting", {}) and isinstance(st["waiting"][name], dict):
+            st["waiting"][name].pop(f"S{s:02d}E{e:02d}", None)
+            if not st["waiting"][name]:
+                st["waiting"].pop(name, None)
         save_state(st)
         event(f"已创建指定资源云下载: {label}")
         print(f"云任务 {tid} 已创建, 之后 run/poll 会自动推进到NAS并补字幕")
@@ -2350,6 +2385,10 @@ def cmd_add(args):
                           "sub_hint": f"{name} S{s:02d}E{e:02d}",
                           "added": time.time(), "stage": "cloud", "wanted": [(s, e)]}
         if ih: st["processed"].append(ih)
+        if name in st.get("waiting", {}) and isinstance(st["waiting"][name], dict):
+            st["waiting"][name].pop(f"S{s:02d}E{e:02d}", None)
+            if not st["waiting"][name]:
+                st["waiting"].pop(name, None)
         save_state(st)
         event(f"已创建追剧云下载: {name} S{s:02d}E{e:02d}")
         print(f"云任务 {tid} 已创建, 之后 run/poll 会自动推进到NAS并补字幕")
@@ -2382,6 +2421,8 @@ def cmd_add(args):
                           "nas_dir": os.path.join(CFG["media_root"], "电影", name), "sub_hint": title[:40],
                           "added": time.time(), "stage": "cloud"}
         if ih: st["processed"].append(ih)
+        st["waiting"].pop(name, None)
+        st["waiting"].pop(show_key(name), None)
         save_state(st)
         event(f"已创建电影云下载: {label}")
         print(f"云任务 {tid} 已创建, 之后 run/poll 会自动推进到NAS并补字幕")
@@ -2451,7 +2492,8 @@ def cmd_status(args):
 
 def cmd_run(args):
     st = state()
-    cycle(st, dry=args.dry, search=not args.search_only)
+    force = getattr(args, "force", False)
+    cycle(st, dry=args.dry, search=not args.search_only, force_search=force)
     save_state(st)
     if args.dry: print("(dry-run: 未提交任何任务)")
 
@@ -2487,7 +2529,7 @@ def main():
     p = sub.add_parser("rmshow"); p.add_argument("name"); p.set_defaults(fn=cmd_rmshow)
     p = sub.add_parser("shows"); p.set_defaults(fn=cmd_shows)
     p = sub.add_parser("status"); p.set_defaults(fn=cmd_status)
-    p = sub.add_parser("run"); p.add_argument("--dry", action="store_true"); p.add_argument("--search-only", action="store_true"); p.set_defaults(fn=cmd_run)
+    p = sub.add_parser("run"); p.add_argument("--dry", action="store_true"); p.add_argument("--search-only", action="store_true"); p.add_argument("--force", action="store_true"); p.set_defaults(fn=cmd_run)
     p = sub.add_parser("poll"); p.set_defaults(fn=lambda a: (save_state((lambda s: (cycle(s, search=False), s)[1])(state()))))
     p = sub.add_parser("sub"); p.add_argument("file"); p.set_defaults(fn=cmd_sub)
     args = ap.parse_args()

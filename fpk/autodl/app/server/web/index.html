@@ -682,7 +682,7 @@ html[data-theme=light] .wish-row:hover{background:rgba(0,0,0,0.015)}
     </div>
     <div class="brand-text">
       <span class="brand-name">4kautodl</span>
-      <span class="badge-ver">v0.2.28</span>
+      <span class="badge-ver">v0.2.29</span>
     </div>
   </div>
   <div class="sub" title="影视资源自动追踪控制台">影视资源自动追踪控制台</div>
@@ -2377,6 +2377,22 @@ async function retryWish(name){
     flash('推进失败: ' + e, false);
   }
 }
+async function delWaiting(name){
+  if(!confirm(`确定要从排队列表中移除「${name}」吗？`)) return;
+  try{
+    const res = await jpost('/api/waiting/delete', {name});
+    flash(res.msg || '已移除排队项');
+    refresh();
+  }catch(e){ flash('移除失败: '+e, false); }
+}
+async function retryWaiting(name){
+  try{
+    flash(`正在重新提交「${name}」...`);
+    const res = await jpost('/api/waiting/retry', {name});
+    flash(res.msg || '已触发重新提交');
+    setTimeout(refresh, 1000);
+  }catch(e){ flash('重试失败: '+e, false); }
+}
 function delWish(key, name){
   if(confirm('确定要移除心愿 ' + (name ? `「${name}」` : '') + ' 吗？')){
     jpost('/api/wish/delete', {key}).then(()=>{
@@ -2461,7 +2477,13 @@ async function refresh(){
       let tagHtml='';
       if(running) tagHtml='<span class="badge-status badge-cloud">推进中</span>';
       else if(isDone) tagHtml='<span class="badge-status badge-done">✓ 已入库</span>';
-      else if(w.waiting_note) tagHtml=`<span class="badge-status badge-sub">${esc(w.waiting_note)}</span>`;
+      else if(w.waiting_note) {
+        const wn = String(w.waiting_note);
+        const isErr = wn.includes('失败') || wn.includes('失效') || wn.includes('未登录');
+        tagHtml = isErr
+          ? `<span class="badge-status badge-fail" title="${esc(wn)}">❌ ${esc(wn.length > 20 ? wn.slice(0, 20) + '...' : wn)}</span>`
+          : `<span class="badge-status badge-sub" title="${esc(wn)}">${esc(wn)}</span>`;
+      }
 
       const isTV = w.kind === 'tv';
       // 默认仅保留一个高亮主动作（电影/自动优先保留「4K下载」，剧集保留「转追剧」）
@@ -2753,17 +2775,51 @@ async function refresh(){
       let witems = [];
       wkeys.forEach(n=>{
         const val = waiting[n];
+        let isErr = false;
+        let subText = '';
         if(typeof val === 'string'){
-          witems.push(`<div class="item"><div class="t"><b>${esc(n)}</b> <span class="dim">(${esc(val)})</span></div><span class="tag cloud">排队中</span></div>`);
+          isErr = val.includes('失败') || val.includes('失效') || val.includes('未登录');
+          subText = `(${esc(val)})`;
         } else {
-          const eps = Object.entries(val||{}).map(([e,r])=>`${e} <span class="dim">(${esc(r)})</span>`).join(', ');
-          witems.push(`<div class="item"><div class="t"><b>${esc(n)}</b> <span class="dim">待上线: ${eps}</span></div><span class="tag cloud">监控中</span></div>`);
+          const entries = Object.entries(val||{});
+          isErr = entries.some(([_, r]) => typeof r === 'string' && (r.includes('失败') || r.includes('失效') || r.includes('未登录')));
+          const eps = entries.map(([e,r])=>`${e} <span class="dim">(${esc(r)})</span>`).join(', ');
+          subText = `待上线: ${eps}`;
         }
+        const tagClass = isErr ? 'tag badge-fail' : 'tag cloud';
+        const tagText = isErr ? '提交异常' : (typeof val === 'string' ? '排队中' : '监控中');
+        witems.push(`
+          <div class="item" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div class="t" style="min-width:0;flex:1">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <b>${esc(n)}</b>
+                <span class="${tagClass}" style="font-size:11px">${tagText}</span>
+              </div>
+              <div class="dim" style="font-size:12px;margin-top:2px;word-break:break-all">${subText}</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:4px;flex-shrink:0">
+              <button class="mini ghost" title="立即重试提交" onclick="retryWaiting('${esc(n)}')">⚡</button>
+              <button class="mini ghost text-bad" title="从排队列表中移除" onclick="delWaiting('${esc(n)}')">✕</button>
+            </div>
+          </div>
+        `);
       });
       keys.forEach(k=>{
         const w = wishes[k];
         if(!w.tasks || !w.tasks.length){
-          witems.push(`<div class="item"><div class="t"><b>${esc(w.name)}</b> <span class="dim">${w.kind==='tv'?'剧集':'电影'}心愿</span></div><span class="tag sub">待抓取</span></div>`);
+          if(!waiting[w.name] && !waiting[k]){
+            witems.push(`
+              <div class="item" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <div class="t" style="min-width:0;flex:1">
+                  <b>${esc(w.name)}</b> <span class="dim">${w.kind==='tv'?'剧集':'电影'}心愿</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+                  <span class="tag sub">待抓取</span>
+                  <button class="mini ghost" title="立即检索资源" onclick="searchWish('${esc(w.name)}')">🔍</button>
+                </div>
+              </div>
+            `);
+          }
         }
       });
       wtEl.innerHTML = witems.length ? witems.join('') : '<div class="dim panel-empty-placeholder">当前暂无排队项</div>';
