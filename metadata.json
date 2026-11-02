@@ -1,0 +1,40 @@
+{
+  "cli_version": "0.12.2",
+  "checkpoint_id": "01M6DSC9RQJZ5JR2C8JF8Y3PTH",
+  "strategy": "manual-commit",
+  "branch": "master",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "autodl-0.2.29.fpk",
+    "autodl.fpk",
+    "fpk/autodl/app/server/gy_autodl.py",
+    "fpk/autodl/app/server/web/app.py",
+    "fpk/autodl/app/server/web/index.html",
+    "fpk/autodl/manifest",
+    "gy_autodl.py",
+    "web/app.py",
+    "web/index.html"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "redaction": {
+    "replacements": 4,
+    "layers": {
+      "betterleaks": 4,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
