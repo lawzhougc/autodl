@@ -1,0 +1,60 @@
+{
+  "cli_version": "0.12.2",
+  "checkpoint_id": "01M6MR3QP5HS0XMCAK9EBPRH48",
+  "strategy": "manual-commit",
+  "branch": "master",
+  "checkpoints_count": 2,
+  "files_touched": [
+    ".gitignore",
+    "autodl-0.2.1.fpk",
+    "autodl-0.2.12.fpk",
+    "autodl-0.2.13.fpk",
+    "autodl-0.2.14.fpk",
+    "autodl-0.2.15.fpk",
+    "autodl-0.2.16.fpk",
+    "autodl-0.2.17.fpk",
+    "autodl-0.2.18.fpk",
+    "autodl-0.2.19.fpk",
+    "autodl-0.2.2.fpk",
+    "autodl-0.2.20.fpk",
+    "autodl-0.2.21.fpk",
+    "autodl-0.2.22.fpk",
+    "autodl-0.2.23.fpk",
+    "autodl-0.2.24.fpk",
+    "autodl-0.2.25.fpk",
+    "autodl-0.2.26.fpk",
+    "autodl-0.2.27.fpk",
+    "autodl-0.2.28.fpk",
+    "autodl-0.2.29.fpk",
+    "autodl-0.2.3.fpk",
+    "autodl-0.2.4.fpk",
+    "autodl-0.2.5.fpk",
+    "autodl-0.2.6.fpk",
+    "autodl-0.2.7.fpk",
+    "autodl-0.2.8.fpk",
+    "autodl-0.2.9.fpk",
+    "autodl.fpk"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "redaction": {
+    "replacements": 13,
+    "layers": {
+      "betterleaks": 11,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 4,
+      "credentialed_uri": 0,
+      "entropy": 7,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
