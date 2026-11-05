@@ -16,6 +16,9 @@ __pycache__/
 .venv/
 venv/
 
+# 打包产物 (安装包通过 GitHub Releases 分发，不纳入代码仓库)
+*.fpk
+
 # 编辑器与开发工具
 .vscode/
 .idea/
