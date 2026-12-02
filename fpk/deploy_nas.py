@@ -10,6 +10,7 @@
 
 import os
 import sys
+import socket
 import subprocess
 import re
 import paramiko
@@ -20,10 +21,26 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 FPK_DIR = os.path.join(ROOT, "fpk", "autodl")
 BUILD_SCRIPT = os.path.join(ROOT, "fpk", "build_fpk.py")
 
-NAS_HOST = os.environ.get("NAS_HOST", "172.21.137.219")
+NAS_CANDIDATE_HOSTS = ["172.21.136.52", "172.21.137.219"]
 NAS_PORT = int(os.environ.get("NAS_PORT", "22"))
 NAS_USER = os.environ.get("NAS_USER", "lawzhou")
 NAS_PASS = os.environ.get("NAS_PASS", "zgc@3slw.com")
+
+
+def resolve_nas_host():
+    env_host = os.environ.get("NAS_HOST", "").strip()
+    if env_host:
+        return env_host
+    for h in NAS_CANDIDATE_HOSTS:
+        try:
+            with socket.create_connection((h, NAS_PORT), timeout=3):
+                return h
+        except Exception:
+            continue
+    return NAS_CANDIDATE_HOSTS[0]
+
+
+NAS_HOST = resolve_nas_host()
 
 
 def get_version():
@@ -102,6 +119,7 @@ def deploy():
 
     print("      覆盖新版本代码与静态资源...")
     run_cmd(ssh, "tar -xzf /tmp/fpk_extract/app.tgz -C /usr/local/apps/@appcenter/autodl/")
+    run_cmd(ssh, "if [ -d /var/apps/autodl/cmd ]; then cp -rf /tmp/fpk_extract/cmd/* /var/apps/autodl/cmd/ && chmod +x /var/apps/autodl/cmd/*; fi 2>/dev/null || true")
     run_cmd(ssh, "chmod +x /usr/local/apps/@appcenter/autodl/server/gy_autodl.py /usr/local/apps/@appcenter/autodl/server/web/app.py /usr/local/apps/@appcenter/autodl/server/bin/depcheck 2>/dev/null || true")
 
     print(f"      更新飞牛应用数据库版本记录为 v{ver}...")
@@ -129,7 +147,7 @@ def deploy():
     ssh.close()
 
     print(f"\n========================================================")
-    print(f"🎉 4kautodl v{ver} 已成功构建并部署到 NAS (172.21.137.219)!")
+    print(f"🎉 4kautodl v{ver} 已成功构建并部署到 NAS ({NAS_HOST})!")
     print(f"⚠️  提醒：请先在本地浏览器测试验证，确认无误后再执行 git push 推送 GitHub！")
     print(f"========================================================")
 

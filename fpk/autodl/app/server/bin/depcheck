@@ -21,15 +21,19 @@ http_code() {
 }
 
 jackett_key() {
-    for c in "${TRIM_PKGVAR}/config.json" "/vol1/@appdata/autodl/config.json" "/opt/autodl/config.json"; do
+    for c in "${TRIM_PKGVAR}/config.json" /vol*/@appdata/autodl/config.json /usr/local/apps/@appdata/autodl/config.json "/opt/autodl/config.json"; do
         if [ -f "$c" ]; then
-            k=$(python3 -c "import json;print(json.load(open('$c')).get('jackett_apikey','').strip())" 2>/dev/null)
+            k=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1],encoding='utf-8')).get('jackett_apikey','').strip())" "$c" 2>/dev/null)
             if [ -n "$k" ]; then echo "$k"; return 0; fi
         fi
     done
-    local cfg="${JACKETT_CONFIG:-/vol1/@appdata/jackett/data/ServerConfig.json}"
-    [ -f "$cfg" ] || return 1
-    python3 -c "import json;print(json.load(open('$cfg'))['APIKey'])" 2>/dev/null
+    for cfg in "${JACKETT_CONFIG}" /vol*/@appdata/jackett/data/ServerConfig.json /volume*/@appdata/jackett/data/ServerConfig.json "/var/lib/jackett/data/ServerConfig.json"; do
+        if [ -n "$cfg" ] && [ -f "$cfg" ]; then
+            k=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1],encoding='utf-8')).get('APIKey','').strip())" "$cfg" 2>/dev/null)
+            if [ -n "$k" ]; then echo "$k"; return 0; fi
+        fi
+    done
+    return 1
 }
 
 echo "== 影视资源自动追踪控制台 · 依赖检查 =="
@@ -98,7 +102,7 @@ if [ -z "$JT_KEY" ]; then
     info "在 fnOS 应用中心安装「Jackett」（默认端口 9117），并至少添加一个可用索引器"
     info "如配置不在默认路径，设置环境变量 JACKETT_CONFIG 指向 ServerConfig.json"
 else
-    JT_CODE=$(http_code "http://127.0.0.1:9117/api/v2.0/indexers/thepiratebay/results?apikey=${JT_KEY}&Query=test" 12)
+    JT_CODE=$(http_code "http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab/api?apikey=${JT_KEY}&t=caps" 6)
     if [ "$JT_CODE" = "200" ]; then
         ok "Jackett 运行中（API 正常）"
     elif [ "$JT_CODE" = "000" ]; then

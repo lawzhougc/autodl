@@ -22,6 +22,7 @@ def sync_files():
     print("==> 1. 同步最新源码到打包目录")
     os.makedirs(SERVER_DIR, exist_ok=True)
     os.makedirs(os.path.join(SERVER_DIR, "web"), exist_ok=True)
+    os.makedirs(os.path.join(SERVER_DIR, "bin"), exist_ok=True)
     os.makedirs(os.path.join(SERVER_DIR, "flaresolverr"), exist_ok=True)
     os.makedirs(os.path.join(FPK_DIR, "app", "www"), exist_ok=True)
     os.makedirs(os.path.join(FPK_DIR, "app", "config"), exist_ok=True)
@@ -32,6 +33,7 @@ def sync_files():
         (os.path.join(ROOT, "web", "app.py"), os.path.join(SERVER_DIR, "web", "app.py")),
         (os.path.join(ROOT, "web", "index.html"), os.path.join(SERVER_DIR, "web", "index.html")),
         (os.path.join(ROOT, "config.example.json"), os.path.join(SERVER_DIR, "config.example.json")),
+        (os.path.join(FPK_DIR, "cmd", "depcheck"), os.path.join(SERVER_DIR, "bin", "depcheck")),
     ]
 
     flare = os.path.join(ROOT, "flaresolverr", "docker-compose.yml")

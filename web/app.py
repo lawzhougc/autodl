@@ -151,12 +151,14 @@ def get_search_task_status():
         return d
 
 _HEALTH_CACHE = {"time": 0, "data": None}
+_HEALTH_LOCK = threading.Lock()
 
 def check_service_health():
     global _HEALTH_CACHE
     now = time.time()
-    if _HEALTH_CACHE["data"] and (now - _HEALTH_CACHE["time"] < 6):
-        return _HEALTH_CACHE["data"]
+    with _HEALTH_LOCK:
+        if _HEALTH_CACHE["data"] and (now - _HEALTH_CACHE["time"] < 6):
+            return _HEALTH_CACHE["data"]
 
     try:
         g.CFG.update(g.load_json(g.CFG_F, {}))
@@ -165,12 +167,12 @@ def check_service_health():
 
     gy_ok, gy_msg = False, "未连接"
     try:
-        gy_url = (g.CFG.get("guangya_url") or g.GY).rstrip("/") + "/api/user"
+        gy_url = g.gy_base_url() + "/api/user"
         d = g.http_json(gy_url, timeout=3)
-        if d.get("is_logged_in") is True or not d.get("error"):
+        if d.get("is_logged_in") is not False and not d.get("error"):
             gy_ok, gy_msg = True, "正常"
         else:
-            gy_msg = "未登录"
+            gy_msg = "未登录(需扫码)"
     except Exception as e:
         err_s = str(e)
         if any(w in err_s for w in ("无效token", "117", "401", "未登录")):
@@ -181,7 +183,7 @@ def check_service_health():
             gy_msg = "未连接"
 
     jt_ok, jt_msg = False, "未连接"
-    jt_url = (g.CFG.get("jackett_url") or g.JT or "http://127.0.0.1:9117").rstrip("/")
+    jt_url = g.jt_base_url()
 
     # 优先尝试使用 Jackett APIKey 探测官方 Torznab 协议 caps 端点 (不依赖 Cookie，最精准且高效)
     key = (g.CFG.get("jackett_apikey") or "").strip()
@@ -290,7 +292,8 @@ def check_service_health():
         "daemon": {"ok": True, "msg": "运行中"},
         "time": now
     }
-    _HEALTH_CACHE = {"time": now, "data": data}
+    with _HEALTH_LOCK:
+        _HEALTH_CACHE = {"time": now, "data": data}
     return data
 
 def get_root_volumes():
@@ -424,10 +427,12 @@ def create_directory(parent, name):
         return {"ok": False, "error": f"创建失败: {e}"}
 
 def wishes():
-    return g.load_json(WISH_F, {})
+    d = g.load_json(WISH_F, {})
+    return d if isinstance(d, dict) else {}
 
 def save_wishes(d):
-    g.save_json(WISH_F, d)
+    with g.file_lock("wish"):
+        g.save_json(WISH_F, d)
 
 def run_script(args, timeout=300):
     """跑 gy_autodl.py 子命令, 返回 (rc, output)"""
@@ -436,88 +441,158 @@ def run_script(args, timeout=300):
     out = (r.stdout + b"\n" + r.stderr).decode("utf-8", "ignore")
     return r.returncode, out
 
+_BG_CMD_LOCK = threading.Lock()
+_RUNNING_BG_CMDS = set()
+_JOB_LOG_LOCK = threading.Lock()
+
 def async_run(args, tag):
-    """后台线程跑脚本(搜索/添加可能耗时1-2分钟), 结果写 jobs.log"""
+    """后台线程跑脚本(搜索/添加可能耗时1-2分钟), 结果写 webjobs.log；对 run/poll 防并发堆叠"""
+    cmd_sig = " ".join(args) if (args and args[0] in ("run", "poll")) else None
+    if cmd_sig:
+        with _BG_CMD_LOCK:
+            if cmd_sig in _RUNNING_BG_CMDS:
+                return False
+            _RUNNING_BG_CMDS.add(cmd_sig)
+
     def worker():
         try:
             rc, out = run_script(args, timeout=600)
             line = f"{time.strftime('%m-%d %H:%M:%S')}\t{tag}\trc={rc}\t{out[-1500:]}"
         except Exception as e:
             line = f"{time.strftime('%m-%d %H:%M:%S')}\t{tag}\tERROR\t{e}"
-        with open(os.path.join(DATA, "logs", "webjobs.log"), "a", encoding="utf-8") as f:
-            f.write(line + "\n" + ("-" * 60) + "\n")
+        finally:
+            if cmd_sig:
+                with _BG_CMD_LOCK:
+                    _RUNNING_BG_CMDS.discard(cmd_sig)
+        try:
+            job_log = os.path.join(DATA, "logs", "webjobs.log")
+            with _JOB_LOG_LOCK:
+                os.makedirs(os.path.dirname(job_log), exist_ok=True)
+                g.rotate_log_if_needed(job_log)
+                with open(job_log, "a", encoding="utf-8") as f:
+                    f.write(line + "\n" + ("-" * 60) + "\n")
+        except Exception:
+            pass
+
     threading.Thread(target=worker, daemon=True).start()
+    return True
 
 _LAST_LOGIN_CHECK = 0
 _LAST_LOGIN_RESULT = False
+_LOGIN_CHECK_LOCK = threading.Lock()
 
 def check_login_cached():
     global _LAST_LOGIN_CHECK, _LAST_LOGIN_RESULT
     now = time.time()
-    if now - _LAST_LOGIN_CHECK < 5:
-        return _LAST_LOGIN_RESULT
-    _LAST_LOGIN_CHECK = now
-    _LAST_LOGIN_RESULT = g.gy_is_logged_in()
-    return _LAST_LOGIN_RESULT
+    with _LOGIN_CHECK_LOCK:
+        if now - _LAST_LOGIN_CHECK < 5:
+            return _LAST_LOGIN_RESULT
+    res = g.gy_is_logged_in()
+    with _LOGIN_CHECK_LOCK:
+        _LAST_LOGIN_CHECK = time.time()
+        _LAST_LOGIN_RESULT = res
+    return res
 
-def sanitize_waiting(st):
-    """若云盘已登录，自动将历史残留的'未登录/登录态已失效'状态实时替换为就绪/重试状态，并触发后台提交"""
-    wt = st.get("waiting", {})
-    if not wt: return False
-    logged_in = check_login_cached()
-    if not logged_in: return False
-    changed = False
-    for k, v in list(wt.items()):
-        if isinstance(v, str):
-            if any(w in v for w in ("未登录", "登录态已失效")):
-                wt[k] = "登录已恢复，等待后台提交..."
-                changed = True
-        elif isinstance(v, dict):
-            for ep, msg in list(v.items()):
-                if isinstance(msg, str) and any(w in msg for w in ("未登录", "登录态已失效")):
-                    v[ep] = "登录已恢复，等待后台提交..."
-                    changed = True
-    if changed:
-        g.save_state(st)
-        async_run(["run", "--force"], "auto retry waiting after login restored")
-    return changed
+_SANITIZE_LOCK = threading.Lock()
+_LAST_AUTO_RETRY = 0
+
+def sanitize_waiting():
+    """若云盘已登录，线程/进程安全地将历史残留的'未登录/登录态已失效'状态净化为重试态，并节流触发后台提交"""
+    global _LAST_AUTO_RETRY
+    st_peek = g.state()
+    wt_peek = st_peek.get("waiting", {})
+    if not wt_peek:
+        return st_peek
+    has_auth_err = False
+    for v in wt_peek.values():
+        if isinstance(v, str) and any(w in v for w in ("未登录", "登录态已失效")):
+            has_auth_err = True; break
+        elif isinstance(v, dict) and any(isinstance( m, str) and any(w in m for w in ("未登录", "登录态已失效")) for m in v.values()):
+            has_auth_err = True; break
+    if not has_auth_err or not check_login_cached():
+        return st_peek
+
+    with _SANITIZE_LOCK:
+        def _clean(st):
+            wt = st.get("waiting", {})
+            changed = False
+            for k, v in list(wt.items()):
+                if isinstance(v, str):
+                    if any(w in v for w in ("未登录", "登录态已失效")):
+                        wt[k] = "登录已恢复，等待后台提交..."
+                        changed = True
+                elif isinstance(v, dict):
+                    for ep, msg in list(v.items()):
+                        if isinstance(msg, str) and any(w in msg for w in ("未登录", "登录态已失效")):
+                            v[ep] = "登录已恢复，等待后台提交..."
+                            changed = True
+            return st, changed
+
+        st_updated, did_change = g.mutate_state(_clean)
+        now = time.time()
+        if did_change and (now - _LAST_AUTO_RETRY > 20):
+            _LAST_AUTO_RETRY = now
+            async_run(["run", "--force"], "auto retry waiting after login restored")
+        return st_updated
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
     def _json(self, code, obj):
-        b = json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(b)))
-        self.end_headers()
-        self.wfile.write(b)
+        b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
 
     def _body(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        return json.loads(self.rfile.read(n) or b"{}")
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0:
+            return {}
+        if n > 2 * 1024 * 1024:
+            raise ValueError("请求体过大")
+        raw = self.rfile.read(n)
+        if not raw:
+            return {}
+        data = json.loads(raw.decode("utf-8", "replace"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON 根节点须为对象")
+        return data
 
     # ---------- API ----------
     def do_GET(self):
         try:
-            if self.path == "/" or self.path.startswith("/index"):
+            parsed_url = urllib.parse.urlparse(self.path)
+            route = parsed_url.path
+            if route == "/" or route.startswith("/index"):
                 return self._file("index.html", "text/html; charset=utf-8")
-            if self.path == "/api/wishes":
-                st = g.state()
-                sanitize_waiting(st)
+            if route == "/api/wishes":
+                st = sanitize_waiting()
                 wl = wishes()
-                # 补充每条心愿的进行中任务信息与等待状态
+                # 补充每条心愿的进行中任务信息与等待状态 (支持中英双语电影别名精确关联)
                 for k, w in wl.items():
                     w["tasks"] = [{"label": t["label"], "stage": t["stage"]}
                                   for t in st["tasks"].values()
                                   if (t.get("kind") == "tv" and g.show_key(t.get("show") or "") == k)
-                                  or (t.get("kind") == "movie" and (k in g.show_key(t.get("label") or "") or g.show_key(t.get("label") or "") in k))]
+                                  or (t.get("kind") == "movie" and (
+                                      g._match_movie_wish(t, k, w)
+                                      or k in g.show_key(t.get("label") or "")
+                                      or g.show_key(t.get("label") or "") in k
+                                  ))]
                     if k in st.get("waiting", {}):
                         w["waiting_note"] = st["waiting"][k]
                 return self._json(200, wl)
-            if self.path == "/api/shows":
+            if route == "/api/shows":
                 return self._json(200, g.shows())
-            if self.path == "/api/config":
+            if route == "/api/config":
                 st = g.state()
                 due, why = g.search_due(st)
                 d = {k: g.CFG.get(k) for k in CONFIG_KEYS}
@@ -525,22 +600,22 @@ class H(BaseHTTPRequestHandler):
                 d["_search_note"] = why
                 d["_last_search"] = st.get("last_search")
                 return self._json(200, d)
-            if self.path == "/api/waiting":
-                st = g.state()
-                sanitize_waiting(st)
+            if route == "/api/waiting":
+                st = sanitize_waiting()
                 return self._json(200, st.get("waiting", {}))
-            if self.path == "/api/tasks":
+            if route == "/api/tasks":
                 st = g.state()
                 tasks = []
                 trs = g.gy_transfers() if any(t.get("stage") == "nas" for t in st.get("tasks", {}).values()) else {}
                 for k, t in st["tasks"].items():
                     e = {"key": k, "label": t.get("label"), "stage": t.get("stage"),
-                         "kind": t.get("kind"), "added": t.get("added"), "error": t.get("error")}
+                         "kind": t.get("kind"), "added": t.get("added"), "done_at": t.get("done_at"),
+                         "hash": t.get("hash"), "idx": t.get("idx"), "error": t.get("error")}
                     if t.get("stage") == "nas":
                         nas_list = []
                         for x in t.get("nas", []):
                             tr = trs.get(str(x.get("nasTaskId")), {})
-                            pct = tr.get("percent")
+                            pct = 100 if x.get("pre_done") else tr.get("percent")
                             sp = tr.get("speed") or tr.get("downloadSpeed") or tr.get("rate")
                             sp_str = ""
                             if sp:
@@ -555,7 +630,7 @@ class H(BaseHTTPRequestHandler):
                                 except Exception:
                                     sp_str = str(sp)
                             nas_list.append({
-                                "file": os.path.basename(x["file"]),
+                                "file": os.path.basename(x.get("file") or ""),
                                 "percent": pct,
                                 "speed": sp_str
                             })
@@ -563,15 +638,15 @@ class H(BaseHTTPRequestHandler):
                     tasks.append(e)
                 tasks.sort(key=lambda x: -(x.get("added") or 0))
                 return self._json(200, tasks)
-            if self.path == "/api/events":
+            if route == "/api/events":
                 try:
-                    with open(g.EV, encoding="utf-8") as f:
+                    with open(g.EV, encoding="utf-8", errors="replace") as f:
                         return self._json(200, f.readlines()[-40:])
                 except Exception:
                     return self._json(200, [])
-            if self.path.startswith("/api/logs"):
+            if route == "/api/logs":
                 # /api/logs?src=events|run|cron|web&lines=200
-                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                qs = urllib.parse.parse_qs(parsed_url.query)
                 src = (qs.get("src", ["events"])[0] or "events").lower()
                 try:
                     lines = max(10, min(2000, int(qs.get("lines", ["200"])[0])))
@@ -596,18 +671,31 @@ class H(BaseHTTPRequestHandler):
                 except Exception as ex:
                     return self._json(200, {"src": src, "lines": 0, "file": path,
                                             "tail": [], "error": str(ex)})
-            if self.path == "/api/search/status":
+            if route == "/api/search/status":
                 return self._json(200, get_search_task_status())
-            if self.path == "/api/health":
+            if route == "/api/health":
                 return self._json(200, check_service_health())
-            if self.path.startswith("/api/fs/dirs"):
-                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if route == "/api/status":
+                st = g.state()
+                health = check_service_health()
+                active_cnt = sum(1 for t in st.get("tasks", {}).values() if t.get("stage") in ("cloud", "nas"))
+                return self._json(200, {
+                    "ok": True,
+                    "health": health,
+                    "active_tasks": active_cnt,
+                    "waiting_count": len(st.get("waiting", {})),
+                    "shows_count": len(g.shows()),
+                })
+            if route == "/api/fs/dirs":
+                qs = urllib.parse.parse_qs(parsed_url.query)
                 req_path = (qs.get("path", [""])[0] or "").strip()
                 return self._json(200, list_directories(req_path))
-            if self.path.startswith("/api/search?"):
-                q = urllib.parse.unquote(self.path.split("q=", 1)[1])
+            if route == "/api/search":
+                qs = urllib.parse.parse_qs(parsed_url.query)
+                q = (qs.get("q", [""])[0] or "").strip()
+                if not q:
+                    return self._json(400, {"error": "empty query"})
                 t = start_search_task(q)
-                # 兼容旧逻辑：如果直接完成(缓存)，直接给 data；否则返回当前状态
                 return self._json(200, t)
             return self._json(404, {"error": "not found"})
         except Exception as e:
@@ -616,28 +704,44 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            body = self._body()
-            if self.path == "/api/wish":          # 登记心愿
+            route = urllib.parse.urlparse(self.path).path
+            try:
+                body = self._body()
+            except (ValueError, json.JSONDecodeError) as be:
+                return self._json(400, {"error": f"无效请求数据: {be}"})
+            if route == "/api/wish":          # 登记心愿
                 name = (body.get("name") or "").strip()
                 kind = body.get("kind") or "auto"
                 if not name: return self._json(400, {"error": "名称不能为空"})
                 key = g.show_key(name)
-                wl = wishes()
-                if key in wl: return self._json(400, {"error": "已在清单中"})
-                wl[key] = {"name": name, "kind": kind, "added": time.time(),
-                           "note": body.get("note") or ""}
-                save_wishes(wl)
+                def _add_wish(wl):
+                    if key in wl:
+                        return False, False
+                    wl[key] = {"name": name, "kind": kind, "added": time.time(),
+                               "note": body.get("note") or ""}
+                    return True, True
+                added = g.mutate_wishes(_add_wish)
+                if not added:
+                    return self._json(400, {"error": "已在清单中"})
                 return self._json(200, {"ok": True, "key": key})
-            elif self.path == "/api/wish/delete":
-                wl = wishes(); wl.pop(body.get("key"), None); save_wishes(wl)
+            elif route == "/api/wish/delete":
+                target_k = body.get("key")
+                g.mutate_wishes(lambda wl: (True, wl.pop(target_k, None) is not None))
                 return self._json(200, {"ok": True})
-            elif self.path == "/api/addshow":     # 登记追剧
-                args = ["addshow", body["name"]]
-                if body.get("last"): args += ["--last", body["last"]]
+            elif route == "/api/addshow":     # 登记追剧
+                sh_name = (body.get("name") or "").strip()
+                if not sh_name:
+                    return self._json(400, {"error": "剧名不能为空"})
+                args = ["addshow", sh_name]
+                if body.get("last"): args += ["--last", str(body["last"]).strip()]
                 rc, out = run_script(args)
+                if rc != 0:
+                    return self._json(400, {"error": out.strip() or "登记追剧失败", "rc": rc})
                 return self._json(200, {"rc": rc, "out": out.strip()})
-            elif self.path == "/api/add":         # 立即下载(单集/电影)
+            elif route == "/api/add":         # 立即下载(单集/电影)
                 name = (body.get("name") or "").strip()
+                if not name:
+                    return self._json(400, {"error": "下载名称不能为空"})
                 magnet = body.get("magnet") or ""
                 infohash = (body.get("infohash") or "").upper()
                 exact_title = body.get("exact_title") or ""
@@ -678,12 +782,12 @@ class H(BaseHTTPRequestHandler):
                     cmd.extend(["--infohash", infohash])
                 async_run(cmd, f"add {name}")
                 return self._json(200, {"ok": True, "msg": "已提交后台下载"})
-            elif self.path == "/api/search":
+            elif route == "/api/search":
                 q = (body.get("q") or "").strip()
                 if not q: return self._json(400, {"error": "empty"})
                 t = start_search_task(q)
                 return self._json(200, t)
-            elif self.path == "/api/config":      # 保存下载节奏设置(用已读的 body)
+            elif route == "/api/config":      # 保存下载节奏设置(用已读的 body)
                 updates = {}
                 for k, v in body.items():
                     if k not in CONFIG_KEYS: continue
@@ -723,71 +827,68 @@ class H(BaseHTTPRequestHandler):
                         v = [x for x in v if x in ("embedded", "shooter", "zimuku", "subhd")]
                     elif k == "zmk_enabled":
                         v = bool(v)
-                    elif k in ("zmk_url", "zmk_cookie", "subhd_email", "subhd_password"):
+                    elif k in ("zmk_url", "zmk_cookie", "subhd_email", "subhd_password",
+                               "jackett_url", "jackett_apikey", "jackett_config"):
                         v = str(v or "").strip()
                     updates[k] = v
                 g.save_cfg(updates)
                 global _HEALTH_CACHE
-                _HEALTH_CACHE = {"time": 0, "data": None}
+                with _HEALTH_LOCK:
+                    _HEALTH_CACHE = {"time": 0, "data": None}
                 return self._json(200, {"ok": True, "cfg": {k: g.CFG.get(k) for k in CONFIG_KEYS}})
-            elif self.path == "/api/fs/mkdir":
+            elif route == "/api/fs/mkdir":
                 parent = (body.get("parent") or "").strip()
                 name = (body.get("name") or "").strip()
                 res = create_directory(parent, name)
                 return self._json(200 if res.get("ok") else 400, res)
-            elif self.path == "/api/task/delete":
+            elif route == "/api/task/delete":
                 key = (body.get("key") or "").strip()
                 if not key: return self._json(400, {"error": "缺少 key"})
                 ok, msg = g.delete_task(key)
                 return self._json(200 if ok else 400, {"ok": ok, "msg": msg})
-            elif self.path == "/api/rmshow":
-                rc, out = run_script(["rmshow", body["name"]])
+            elif route == "/api/rmshow":
+                sh_name = (body.get("name") or "").strip()
+                if not sh_name: return self._json(400, {"error": "缺少剧名"})
+                rc, out = run_script(["rmshow", sh_name])
                 return self._json(200, {"rc": rc, "out": out.strip()})
-            elif self.path == "/api/waiting/delete":
+            elif route == "/api/waiting/delete":
                 name = (body.get("name") or "").strip()
                 if not name:
                     return self._json(400, {"error": "name required"})
-                st = g.state()
-                wt = st.get("waiting", {})
-                removed = False
-                if name in wt:
-                    wt.pop(name, None)
-                    removed = True
-                else:
-                    for k in list(wt.keys()):
-                        if g.show_key(k) == g.show_key(name):
-                            wt.pop(k, None)
-                            removed = True
-                if removed:
-                    g.save_state(st)
+                def _del_wt(st):
+                    wt = st.get("waiting", {})
+                    removed = False
+                    if name in wt:
+                        wt.pop(name, None)
+                        removed = True
+                    else:
+                        for k in list(wt.keys()):
+                            if g.show_key(k) == g.show_key(name):
+                                wt.pop(k, None)
+                                removed = True
+                    return removed
+                if g.mutate_state(_del_wt):
                     g.log(f"已从排队中移除: {name}")
                     return self._json(200, {"ok": True, "msg": f"已从排队列表中移除 {name}"})
                 return self._json(404, {"error": f"排队项 {name} 不存在"})
-            elif self.path == "/api/waiting/retry":
+            elif route == "/api/waiting/retry":
                 name = (body.get("name") or "").strip()
-                st = g.state()
-                wt = st.get("waiting", {})
-                target_key = None
-                if name in wt:
-                    target_key = name
-                else:
-                    for k in wt:
-                        if g.show_key(k) == g.show_key(name):
-                            target_key = k
-                            break
-                if target_key:
-                    val = wt[target_key]
-                    if isinstance(val, dict):
-                        for ep in val: val[ep] = "重新提交中..."
-                    else:
-                        wt[target_key] = "重新提交中..."
-                    g.save_state(st)
+                def _mark_retry(st):
+                    wt = st.get("waiting", {})
+                    target_key = name if name in wt else next((k for k in wt if g.show_key(k) == g.show_key(name)), None)
+                    if target_key:
+                        val = wt[target_key]
+                        if isinstance(val, dict):
+                            for ep in val: val[ep] = "重新提交中..."
+                        else:
+                            wt[target_key] = "重新提交中..."
+                g.mutate_state(_mark_retry)
                 async_run(["run", "--force"], f"manual retry waiting: {name or 'all'}")
                 return self._json(200, {"ok": True, "msg": f"已触发重新提交 {name or '全部'}".strip()})
-            elif self.path == "/api/run":         # 手动触发主循环
+            elif route == "/api/run":         # 手动触发主循环
                 async_run(["run", "--force"], "manual run")
                 return self._json(200, {"ok": True, "msg": "已触发 run (强制搜索)"})
-            elif self.path == "/api/poll":
+            elif route == "/api/poll":
                 async_run(["poll"], "manual poll")
                 return self._json(200, {"ok": True, "msg": "已触发 poll"})
             else:
@@ -797,19 +898,28 @@ class H(BaseHTTPRequestHandler):
             return self._json(500, {"error": str(e)})
 
     def _file(self, name, ctype):
-        p = os.path.join(WEB_DIR, name)
+        safe_name = os.path.basename(name)
+        p = os.path.join(WEB_DIR, safe_name)
         with open(p, "rb") as f:
             b = f.read()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(b)))
-        self.end_headers()
-        self.wfile.write(b)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+class DaemonThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
 if __name__ == "__main__":
-    import socket
     s = socket.socket()
     try:  # 已有实例在跑则退出(cron 保活幂等)
+        s.settimeout(2)
         s.connect(("127.0.0.1", PORT)); sys.exit(0)
     except Exception:
         pass
@@ -831,7 +941,7 @@ if __name__ == "__main__":
                 # 若存在等待重试的排队项且云盘已登录，触发全量强制推进
                 if has_recoverable and check_login_cached():
                     idle_counter = 0
-                    sanitize_waiting(st)
+                    sanitize_waiting()
                     run_script(["run", "--force"], timeout=180)
                 # 存在活跃任务每 30 秒执行；完全空闲时每 5 分钟 (10 次循环) 执行一次用于常规生命周期维护
                 elif has_active or idle_counter >= 10:
@@ -842,6 +952,11 @@ if __name__ == "__main__":
     t_poll = threading.Thread(target=_bg_poll_worker, daemon=True)
     t_poll.start()
 
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
+    srv = DaemonThreadingHTTPServer(("0.0.0.0", PORT), H)
     print(f"gy_autodl web on :{PORT}", flush=True)
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()

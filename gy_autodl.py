@@ -14,8 +14,9 @@ gy_autodl — fnOS 自动追剧/电影下载工作流
   sub <视频文件>               手动补字幕
 配置: config.json / shows.json / state.json (与本文件同目录)
 """
-import argparse, html as html_mod, io, json, os, re, socket, subprocess, sys, time, zipfile
+import argparse, copy, html as html_mod, io, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, zipfile
 import hashlib, gzip, struct, base64, http.cookiejar
+from contextlib import contextmanager
 try:
     import fcntl
 except ImportError:
@@ -29,11 +30,13 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 # 脚本模式时: 配置与状态就在脚本同目录
 _VAR = os.environ.get("TRIM_PKGVAR", "")
 DATA = _VAR if (_VAR and os.path.isdir(_VAR)) else BASE
-GY = "http://127.0.0.1:8998"
-JT = "http://127.0.0.1:9117"
+GY = os.environ.get("GY_URL", "http://127.0.0.1:8998").rstrip("/")
+JT = os.environ.get("JACKETT_URL", "http://127.0.0.1:9117").rstrip("/")
 LOG = os.path.join(DATA, "logs", "run.log")
 EV = os.path.join(DATA, "logs", "events.log")
 MB = 1024 * 1024
+MAX_LOG_BYTES = 5 * MB
+MAX_PROCESSED_HASHES = 500
 
 DEFAULT_CFG = {
     "jackett_url": "http://127.0.0.1:9117",
@@ -79,13 +82,28 @@ DEFAULT_CFG = {
     "subhd_password": "",
 }
 
+_IO_LOCK = threading.RLock()
+
+def rotate_log_if_needed(path, max_bytes=MAX_LOG_BYTES):
+    """轻量级日志轮转: 超过阈值时保留一份 .1 历史备份，防止长期运行撑满系统分区"""
+    try:
+        if os.path.exists(path) and os.path.getsize(path) >= max_bytes:
+            bak = path + ".1"
+            os.replace(path, bak)
+    except Exception:
+        pass
+
 def log(msg):
     line = f"[{datetime.now().strftime('%m-%d %H:%M:%S')}] {msg}"
     print(line, flush=True)
     try:
-        os.makedirs(os.path.dirname(LOG), exist_ok=True)
-        with open(LOG, "a", encoding="utf-8") as f: f.write(line + "\n")
-    except Exception: pass
+        with _IO_LOCK:
+            os.makedirs(os.path.dirname(LOG), exist_ok=True)
+            rotate_log_if_needed(LOG)
+            with open(LOG, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except Exception:
+        pass
 
 # ---------------------------------------------------------------- 错误防刷屏与节流
 _LAST_ERRORS = {}
@@ -98,51 +116,145 @@ def log_throttled(key: str, msg: str, interval: int = 600):
     - 当状态恢复正常或错误变更时即时清除并输出。
     """
     now = time.time()
-    info = _LAST_ERRORS.get(key)
-    if not info or info.get("last_msg") != msg:
-        _LAST_ERRORS[key] = {"last_msg": msg, "first_time": now, "last_log": now, "count": 1}
-        log(msg)
-        return
-    info["count"] += 1
-    if now - info["last_log"] >= interval:
-        elapsed_min = round((now - info["first_time"]) / 60, 1)
-        log(f"{msg} (已持续出现 {info['count']} 次，约 {elapsed_min} 分钟)")
-        info["last_log"] = now
+    with _IO_LOCK:
+        info = _LAST_ERRORS.get(key)
+        if not info or info.get("last_msg") != msg:
+            _LAST_ERRORS[key] = {"last_msg": msg, "first_time": now, "last_log": now, "count": 1}
+            should_log = msg
+        else:
+            info["count"] += 1
+            if now - info["last_log"] >= interval:
+                elapsed_min = round((now - info["first_time"]) / 60, 1)
+                should_log = f"{msg} (已持续出现 {info['count']} 次，约 {elapsed_min} 分钟)"
+                info["last_log"] = now
+            else:
+                should_log = None
+    if should_log:
+        log(should_log)
 
 def clear_throttled_error(key: str, recovery_msg: str = None):
     """当异常状态恢复正常时调用，清除节流并在需要时输出恢复通知"""
-    if key in _LAST_ERRORS:
-        info = _LAST_ERRORS.pop(key)
-        if recovery_msg and info.get("count", 0) > 1:
-            log(recovery_msg)
+    with _IO_LOCK:
+        info = _LAST_ERRORS.pop(key, None)
+    if info and recovery_msg and info.get("count", 0) > 1:
+        log(recovery_msg)
 
 def event(msg):
     log("EVENT " + msg)
     try:
-        with open(EV, "a", encoding="utf-8") as f:
-            f.write(f"{datetime.now().isoformat(timespec='seconds')}\t{msg}\n")
-    except Exception: pass
+        with _IO_LOCK:
+            os.makedirs(os.path.dirname(EV), exist_ok=True)
+            rotate_log_if_needed(EV)
+            with open(EV, "a", encoding="utf-8") as f:
+                f.write(f"{datetime.now().isoformat(timespec='seconds')}\t{msg}\n")
+    except Exception:
+        pass
+
+@contextmanager
+def file_lock(name="state", timeout=15.0):
+    """跨进程 + 跨线程排他文件锁，避免 Web 控制台与后台 cron/poll 并发读写 JSON 引发竞态或丢数据"""
+    with _IO_LOCK:
+        lock_dir = "/tmp" if os.path.isdir("/tmp") else DATA
+        os.makedirs(lock_dir, exist_ok=True)
+        lock_path = os.path.join(lock_dir, f"gy_autodl_{name}.lock")
+        fp = None
+        locked = False
+        try:
+            fp = open(lock_path, "a+", encoding="utf-8")
+            if fcntl is not None:
+                deadline = time.time() + timeout
+                while True:
+                    try:
+                        fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except (BlockingIOError, IOError):
+                        if time.time() >= deadline:
+                            break
+                        time.sleep(0.05)
+            yield
+        finally:
+            if fp is not None:
+                try:
+                    if locked and fcntl is not None:
+                        fcntl.flock(fp, fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    fp.close()
+                except Exception:
+                    pass
 
 def load_json(path, default):
     try:
-        with open(path, encoding="utf-8") as f: return json.load(f)
-    except Exception: return default
+        with _IO_LOCK:
+            with open(path, encoding="utf-8") as f:
+                val = json.load(f)
+                return copy.deepcopy(default) if val is None else val
+    except Exception:
+        return copy.deepcopy(default)
 
-def save_json(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+def save_json(path, data, mode=None):
+    """并发安全的原子写盘: 唯一临时文件名 + fsync + replace 重试，杜绝多线程共享 .tmp 冲突或截断为空"""
+    with _IO_LOCK:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        orig_mode = mode
+        if orig_mode is None and os.path.exists(path):
+            try:
+                orig_mode = os.stat(path).st_mode & 0o777
+            except Exception:
+                orig_mode = None
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+            if orig_mode is not None:
+                try:
+                    os.chmod(tmp, orig_mode)
+                except Exception:
+                    pass
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except Exception:
+                    pass
 
 CFG_F = os.path.join(DATA, "config.json")
 CFG = dict(DEFAULT_CFG, **load_json(CFG_F, {}))
 
+def gy_base_url():
+    return (CFG.get("guangya_url") or os.environ.get("GY_URL") or GY).strip().rstrip("/")
+
+def jt_base_url():
+    return (CFG.get("jackett_url") or os.environ.get("JACKETT_URL") or JT).strip().rstrip("/")
+
 def save_cfg(updates):
-    """更新并落盘 config.json, 同时刷新内存 CFG"""
-    cur = load_json(CFG_F, {})
-    cur.update(updates or {})
-    with open(CFG_F, "w", encoding="utf-8") as f:
-        json.dump(cur, f, ensure_ascii=False, indent=1)
-    CFG.update(updates or {})
+    """原子更新并落盘 config.json, 同时刷新内存 CFG 与关联会话缓存"""
+    global _ZMK_OP, _ZMK_CJ
+    with file_lock("cfg"):
+        cur = load_json(CFG_F, {})
+        cur.update(updates or {})
+        save_json(CFG_F, cur)
+        CFG.update(updates or {})
+        if updates and any(k in updates for k in ("zmk_url", "zmk_cookie")):
+            _ZMK_OP = None
+            _ZMK_CJ = None
     return CFG
 SHOWS_F = os.path.join(DATA, "shows.json")
 STATE_F = os.path.join(DATA, "state.json")
@@ -200,13 +312,14 @@ def http_json(url, data=None, headers=None, timeout=30, method=None):
 
 def gy_check_login():
     """检查光鸭云盘登录状态，若未登录或未启动则直接给出友好提示"""
+    base = gy_base_url()
     try:
-        d = http_json(GY + "/api/user", timeout=5)
+        d = http_json(base + "/api/user", timeout=5)
     except Exception as e:
         err_s = str(e)
         if any(w in err_s for w in ("无效token", "117", "401", "未登录")):
             raise RuntimeError("光鸭云盘当前未登录或登录态已失效！请先打开 fnOS 应用中心的「光鸭网盘」，扫码登录后再试") from None
-        raise RuntimeError(f"无法连接光鸭云盘 App (端口 8998): {e}。请确保已在 fnOS 安装并启动光鸭网盘") from None
+        raise RuntimeError(f"无法连接光鸭云盘 App ({base}): {e}。请确保已在 fnOS 安装并启动光鸭网盘") from None
     if d.get("is_logged_in") is False or d.get("error"):
         raise RuntimeError("光鸭云盘当前未登录或登录态已失效！请先打开 fnOS 应用中心的「光鸭网盘」，扫码登录后再试")
     return d
@@ -233,9 +346,9 @@ def has_recoverable_waiting(st):
                     return True
     return False
 
-def gy_get(path, timeout=30):  return http_json(GY + path, timeout=timeout)
+def gy_get(path, timeout=30):  return http_json(gy_base_url() + path, timeout=timeout)
 def gy_post(path, body, timeout=60):
-    return http_json(GY + path, json.dumps(body).encode(), {"Content-Type": "application/json"}, timeout)
+    return http_json(gy_base_url() + path, json.dumps(body).encode(), {"Content-Type": "application/json"}, timeout)
 
 # ---------------------------------------------------------------- 光鸭云盘
 def gy_list(pid):
@@ -299,7 +412,7 @@ def gy_resolve_torrent(tbytes, filename="t.torrent"):
     b = "----gyautodl" + str(int(time.time()))
     body = (f"--{b}\r\nContent-Disposition: form-data; name=\"torrent\"; filename=\"{filename}\"\r\n"
             f"Content-Type: application/x-bittorrent\r\n\r\n").encode() + tbytes + f"\r\n--{b}--\r\n".encode()
-    return http_json(GY + "/api/cloud-add/resolve", body,
+    return http_json(gy_base_url() + "/api/cloud-add/resolve", body,
                      {"Content-Type": f"multipart/form-data; boundary={b}"}, timeout=90)
 
 def gy_add_magnet(url, parent_id, file_indexes=None, new_name=None):
@@ -312,7 +425,8 @@ def gy_add_magnet(url, parent_id, file_indexes=None, new_name=None):
         raise RuntimeError(f"云任务创建失败: {json.dumps(r, ensure_ascii=False)[:300]}")
     return str(tid)
 
-def gy_cloud_tasks(pages=2):
+def gy_cloud_tasks(pages=5, strict=False):
+    """获取云端离线任务列表。strict=True 时，若首页请求即网络/鉴权失败则返回 None，避免调用方误判任务丢失"""
     out = []
     for p in range(pages):
         try:
@@ -330,6 +444,8 @@ def gy_cloud_tasks(pages=2):
             else:
                 friendly_msg = f"⚠️ 获取云任务列表第 {p} 页异常: {e}"
             log_throttled("gy_cloud_tasks", friendly_msg, interval=600)
+            if strict and p == 0:
+                return None
             break
     return out
 
@@ -358,8 +474,8 @@ def gy_transfer_delete(task_id, delete_file=False):
         log(f"删除光鸭传输任务 {task_id} 异常: {e}")
         return None
 
-def gy_transfers():
-    """获取 NAS 下载传输状态，统一标准化映射为 {str(taskId): item_dict}"""
+def gy_transfers(strict=False):
+    """获取 NAS 下载传输状态，统一标准化映射为 {str(taskId): item_dict}。strict=True 时请求异常返回 None"""
     try:
         raw = gy_get("/api/transfers", timeout=30)
         clear_throttled_error("gy_transfers", "✅ 光鸭 NAS 传输列表已恢复正常")
@@ -372,7 +488,7 @@ def gy_transfers():
         else:
             friendly_msg = f"⚠️ 获取传输列表失败: {e}"
         log_throttled("gy_transfers", friendly_msg, interval=600)
-        return {}
+        return None if strict else {}
     if isinstance(raw, dict):
         if "list" in raw and isinstance(raw["list"], list):
             return {str(item.get("taskId")): item for item in raw["list"] if isinstance(item, dict) and item.get("taskId")}
@@ -469,8 +585,8 @@ def jt_key():
 def jackett_search(query, category=None):
     """并行搜索索引器 → 标准化结果列表"""
     key = jt_key()
-    jt_url = (CFG.get("jackett_url") or JT).rstrip("/")
-    timeout = min(30, int(CFG.get("search_timeout", 30)))
+    jt_url = jt_base_url()
+    timeout = max(5, min(60, int(CFG.get("search_timeout", 30) or 30)))
     def one(idx):
         url = (f"{jt_url}/api/v2.0/indexers/{idx}/results?apikey={key}"
                + (f"&Category={category}" if category else "")
@@ -787,9 +903,18 @@ RE_SEASON_CN = re.compile(r"第\s*([一二三四五六七八九十\d]+)\s*季")
 CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 
 def cn_season_num(s):
-    """中文/阿拉伯数字 → int; 失败 None"""
+    """中文/阿拉伯数字 → int (支持 1~99，如 '十一'→11, '二十三'→23); 失败 None"""
+    if not s: return None
+    s = s.strip()
     if s.isdigit(): return int(s)
-    return CN_NUM.get(s)
+    if s in CN_NUM: return CN_NUM[s]
+    if "十" in s:
+        left, right = s.split("十", 1)
+        tens = 1 if left == "" else CN_NUM.get(left)
+        ones = 0 if right == "" else CN_NUM.get(right)
+        if tens is not None and ones is not None:
+            return tens * 10 + ones
+    return None
 
 def douban_lookup(q):
     """豆瓣 subject_suggest → [{title_cn, title_en, year, is_tv, season}]"""
@@ -843,12 +968,44 @@ def clean_release(title):
     t = re.sub(r"\[.*?\]|\(.*?\)", " ", title)
     return sanitize(re.sub(r"\s+", " ", t).strip(" .-")[:70])
 
+NON_VIDEO_EXTS = {
+    ".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup",
+    ".nfo", ".txt", ".jpg", ".jpeg", ".png", ".gif", ".webp",
+    ".rar", ".zip", ".7z", ".tar", ".gz", ".exe", ".apk", ".torrent", ".url", ".html"
+}
+
 def is_video(name):
     return name.lower().endswith((".mkv", ".mp4", ".ts", ".m2ts", ".avi", ".mov", ".wmv", ".flv", ".rmvb"))
 
+def is_non_video_artifact(name):
+    ext = os.path.splitext((name or "").strip())[1].lower()
+    return ext in NON_VIDEO_EXTS
+
+def ensure_video_ext(name, default_ext=".mkv"):
+    """确保文件名带有合法视频扩展名；若末尾是 .S01E02 / .2160p / .x265 等句点分隔词，直接追加后缀而非截断！"""
+    if is_video(name):
+        return name
+    return f"{name}{default_ext}"
+
 def ep_from_name(name):
+    if not name: return None
     m = RE_EP.search(name)
     if m: return int(m.group(1)), int(m.group(2))
+    return None
+
+def parse_season_ep(name):
+    """从文件名或提示词解析 (季, 集) 元组；兼容 S01E02 / 1x02 / EP02 / 第02集"""
+    if not name: return None
+    se = ep_from_name(name)
+    if se: return se
+    m_x = re.search(r"\b(\d{1,2})x(\d{1,3})\b", name, re.I)
+    if m_x: return int(m_x.group(1)), int(m_x.group(2))
+    m_ep = re.search(r"(?:\bEP?\.?\s*(\d{1,3})\b|第\s*(\d{1,3})\s*[集话話])", name, re.I)
+    if m_ep:
+        e_val = int(m_ep.group(1) or m_ep.group(2))
+        ms = RE_SEASON.search(name)
+        s_val = int(ms.group(1)) if ms else 1
+        return s_val, e_val
     return None
 
 # ---------------------------------------------------------------- 字幕
@@ -1030,35 +1187,73 @@ def subhd_download_one(opener, code):
         log(f"SubHD 下载 {code} 失败: {e}")
         return None
 
+def _decode_zip_filename(info):
+    """修复中文压缩包内 GBK/GB18030 文件名被 Python zipfile 默认按 CP437 解码产生乱码的问题"""
+    name = info.filename
+    if not (info.flag_bits & 0x800):
+        try:
+            raw_name = name.encode("cp437")
+            for enc in ("utf-8", "gb18030", "big5"):
+                try:
+                    return raw_name.decode(enc)
+                except UnicodeDecodeError:
+                    continue
+        except Exception:
+            pass
+    return name
+
 def extract_sub_archive(raw, target_ep=None):
     """zip/rar → (bytes, ext)；也接受裸 srt/ass。支持根据目标集数精准筛选多集包"""
     if not raw: return None, None
     if raw[:2] == b"PK" or raw[:6].startswith(b"Rar!"):
-        cands = []  # (name, size, read_fn)
+        cands = []  # (decoded_name, size, data_bytes)
         if raw[:2] == b"PK":
             try:
-                zf = zipfile.ZipFile(io.BytesIO(raw))
-                for i in zf.infolist():
-                    if not i.is_dir() and i.filename.lower().endswith((".srt", ".ass", ".ssa")):
-                        cands.append((i.filename, i.file_size, lambda i=i: zf.read(i)))
+                with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                    for i in zf.infolist():
+                        if i.is_dir() or i.file_size <= 0 or i.file_size > 30 * MB:
+                            continue
+                        dec_name = _decode_zip_filename(i)
+                        if dec_name.lower().endswith((".srt", ".ass", ".ssa")):
+                            cands.append((dec_name, i.file_size, zf.read(i)))
             except Exception as e:
                 log(f"解析 ZIP 字幕包异常: {e}")
                 return None, None
-        else:  # RAR (含 RAR5): 用 7z 解(p7zip-rar)
-            tmp = f"/tmp/gy_sub_{int(time.time()*1000)}.rar"
-            with open(tmp, "wb") as f: f.write(raw)
+        else:  # RAR (含 RAR5): 使用临时目录并在清理前完成字节读取，支持多解压工具回退
+            tmpdir = tempfile.mkdtemp(prefix="gy_sub_")
             try:
-                d = tmp + ".d"
-                subprocess.run(["7z", "x", "-y", f"-o{d}", tmp], capture_output=True, timeout=120)
-                for root, _, files in os.walk(d):
-                    for fn in files:
-                        if fn.lower().endswith((".srt", ".ass", ".ssa")):
-                            p = os.path.join(root, fn)
-                            cands.append((fn, os.path.getsize(p), lambda p=p: open(p, "rb").read()))
+                rar_path = os.path.join(tmpdir, "sub.rar")
+                out_dir = os.path.join(tmpdir, "out")
+                os.makedirs(out_dir, exist_ok=True)
+                with open(rar_path, "wb") as f:
+                    f.write(raw)
+                extracted = False
+                for cmd in (
+                    ["7z", "x", "-y", f"-o{out_dir}", rar_path],
+                    ["7zz", "x", "-y", f"-o{out_dir}", rar_path],
+                    ["7za", "x", "-y", f"-o{out_dir}", rar_path],
+                    ["unrar", "x", "-y", rar_path, out_dir + os.sep],
+                    ["unar", "-f", "-o", out_dir, rar_path],
+                ):
+                    if not shutil.which(cmd[0]):
+                        continue
+                    r = subprocess.run(cmd, capture_output=True, timeout=120)
+                    if r.returncode == 0:
+                        extracted = True
+                        break
+                if extracted or os.listdir(out_dir):
+                    for root, _, files in os.walk(out_dir):
+                        for fn in files:
+                            if fn.lower().endswith((".srt", ".ass", ".ssa")):
+                                p = os.path.join(root, fn)
+                                sz = os.path.getsize(p)
+                                if 0 < sz <= 30 * MB:
+                                    with open(p, "rb") as sf:
+                                        cands.append((fn, sz, sf.read()))
             except Exception as e:
                 log(f"解析 RAR 字幕包异常: {e}")
             finally:
-                subprocess.run(["rm", "-rf", tmp, tmp + ".d"], capture_output=True)
+                shutil.rmtree(tmpdir, ignore_errors=True)
         if not cands: return None, None
 
         # 单集匹配支持: 如果存在 target_ep (s, e)，优先挑选文件名包含目标集数的字幕
@@ -1066,8 +1261,9 @@ def extract_sub_archive(raw, target_ep=None):
             e_num = int(target_ep[1])
             ep_patterns = [
                 re.compile(rf"[._\- \[]e0?{e_num}[._\- \]]", re.I),
+                re.compile(rf"\bs\d{{1,2}}e0?{e_num}\b", re.I),
                 re.compile(rf"ep0?{e_num}[._\- \]]", re.I),
-                re.compile(rf"第0?{e_num}集", re.I),
+                re.compile(rf"第0?{e_num}[集话話]", re.I),
                 re.compile(rf"[._\- ]0?{e_num}[._\- ]", re.I)
             ]
             ep_cands = [c for c in cands if any(p.search(os.path.basename(c[0])) for p in ep_patterns)]
@@ -1080,22 +1276,41 @@ def extract_sub_archive(raw, target_ep=None):
             return (l_rank, f_rank, sdh, -c[1])
 
         best = min(cands, key=sub_score)
-        return best[2](), best[0].rsplit(".", 1)[-1].lower()
+        return best[2], best[0].rsplit(".", 1)[-1].lower()
 
-    if raw.lstrip()[:12].lower().startswith(b"[script info"): return raw, "ass"
-    if raw.lstrip().startswith((b"1", b"\xef\xbb\xbf1")) and b"-->" in raw[:2000]: return raw, "srt"
+    # 裸字幕文本检测 (兼容 UTF-8 / UTF-8 BOM / UTF-16LE / UTF-16BE / GB18030)
+    head_bytes = raw[:4096]
+    head_txt = ""
+    for enc in ("utf-8-sig", "utf-16", "gb18030"):
+        try:
+            head_txt = head_bytes.decode(enc).lstrip()
+            break
+        except Exception:
+            continue
+    if not head_txt:
+        head_txt = head_bytes.decode("utf-8", "ignore").lstrip()
+    if head_txt[:30].lower().startswith("[script info"):
+        return raw, "ass"
+    if "-->" in head_txt[:2000]:
+        return raw, "srt"
     return None, None
 
 def ass_to_srt(data, workdir):
-    tmp = os.path.join(workdir, f".{int(time.time()*1000)}.cvt.ass")
-    open(tmp, "wb").write(data)
+    tmp = os.path.join(workdir, f".{os.getpid()}.{int(time.time()*1000)}.cvt.ass")
     srt = tmp[:-4] + ".srt"
-    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", tmp, srt], capture_output=True, timeout=120)
-    os.unlink(tmp)
-    if r.returncode == 0 and os.path.exists(srt) and os.path.getsize(srt) > 200:
-        return open(srt, "rb").read()
-    if os.path.exists(srt): os.unlink(srt)
-    return None
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", tmp, srt], capture_output=True, timeout=120)
+        if r.returncode == 0 and os.path.exists(srt) and os.path.getsize(srt) > 200:
+            with open(srt, "rb") as sf:
+                return sf.read()
+        return None
+    finally:
+        for p in (tmp, srt):
+            if os.path.exists(p):
+                try: os.unlink(p)
+                except Exception: pass
 
 def shooter_file_hash(path):
     """计算射手网(Shooter)复合特征哈希: 4个4KB数据块的MD5拼接"""
@@ -1312,8 +1527,7 @@ def zmk_save_cookies():
     try:
         if _ZMK_CJ:
             data = {c.name: c.value for c in _ZMK_CJ}
-            with open(cookie_file, "w", encoding="utf-8") as f:
-                json.dump(data, f)
+            save_json(cookie_file, data)
     except Exception:
         pass
 
@@ -1556,18 +1770,146 @@ def find_subtitle(video_path, hint):
     return ["未找到中文字幕"]
 
 # ---------------------------------------------------------------- 状态
-def state(): return load_json(STATE_F, {"tasks": {}, "processed": [], "waiting": {}})
-def save_state(s): save_json(STATE_F, s)
-def shows(): return load_json(SHOWS_F, [])
-def save_shows(x): save_json(SHOWS_F, x)
+_TLS = threading.local()
 
-def already_have_video(show, s, e, quality_prefix="2160"):
-    """NAS 上已有该集(任意 2160p 版本)则跳过"""
+def _trim_processed(lst):
+    if not lst:
+        return []
+    seen = set()
+    out_rev = []
+    for x in reversed(lst):
+        if not x: continue
+        u = str(x).upper()
+        if u not in seen:
+            seen.add(u)
+            out_rev.append(u)
+            if len(out_rev) >= MAX_PROCESSED_HASHES:
+                break
+    out_rev.reverse()
+    return out_rev
+
+def state():
+    st = load_json(STATE_F, {"tasks": {}, "processed": [], "waiting": {}})
+    if not isinstance(st, dict):
+        st = {"tasks": {}, "processed": [], "waiting": {}}
+    if not isinstance(st.get("tasks"), dict): st["tasks"] = {}
+    if not isinstance(st.get("processed"), list): st["processed"] = []
+    if not isinstance(st.get("waiting"), dict): st["waiting"] = {}
+    return st
+
+def save_state(s, base_snapshot=None):
+    """并发安全保存 state.json。支持长周期 cycle 的三路状态合并，防止覆盖并发新增/删除的任务与排队项"""
+    snap = base_snapshot if base_snapshot is not None else getattr(_TLS, "base_snapshot", None)
+    with file_lock("state"):
+        if snap is not None and os.path.exists(STATE_F):
+            disk = state()
+            orig_tasks = snap.get("tasks", {})
+            cur_tasks = s.get("tasks", {})
+            disk_tasks = disk.get("tasks", {})
+            merged_tasks = {}
+            for k, v in cur_tasks.items():
+                if k in orig_tasks and k not in disk_tasks:
+                    continue
+                merged_tasks[k] = v
+            for k, v in disk_tasks.items():
+                if k not in orig_tasks and k not in merged_tasks:
+                    merged_tasks[k] = v
+            s["tasks"] = merged_tasks
+
+            orig_wt = snap.get("waiting", {})
+            cur_wt = s.get("waiting", {})
+            disk_wt = disk.get("waiting", {})
+            merged_wt = {}
+            for k, v in cur_wt.items():
+                if k in orig_wt and k not in disk_wt and v == orig_wt.get(k):
+                    continue
+                merged_wt[k] = v
+            for k, v in disk_wt.items():
+                if k not in orig_wt and k not in merged_wt:
+                    merged_wt[k] = v
+            s["waiting"] = merged_wt
+
+            orig_proc = {str(x).upper() for x in snap.get("processed", []) if x}
+            disk_proc = [str(x).upper() for x in disk.get("processed", []) if x]
+            disk_proc_set = set(disk_proc)
+            removed_proc = orig_proc - disk_proc_set
+            combined_proc = list(disk_proc) + [
+                str(x).upper() for x in s.get("processed", [])
+                if x and str(x).upper() not in disk_proc_set and str(x).upper() not in removed_proc
+            ]
+            s["processed"] = _trim_processed(combined_proc)
+        else:
+            s["processed"] = _trim_processed(s.get("processed", []))
+        save_json(STATE_F, s)
+        if snap is not None:
+            snap["tasks"] = copy.deepcopy(s.get("tasks", {}))
+            snap["waiting"] = copy.deepcopy(s.get("waiting", {}))
+            snap["processed"] = list(s.get("processed", []))
+
+def mutate_state(fn):
+    """排他短事务更新 state.json: 读取最新磁盘状态 → 执行变更 → 原子落盘"""
+    with file_lock("state"):
+        st = state()
+        res = fn(st)
+        st["processed"] = _trim_processed(st.get("processed", []))
+        save_json(STATE_F, st)
+        return res
+
+def shows():
+    lst = load_json(SHOWS_F, [])
+    return lst if isinstance(lst, list) else []
+
+def save_shows(x):
+    with file_lock("shows"):
+        save_json(SHOWS_F, x)
+
+def mutate_shows(fn):
+    with file_lock("shows"):
+        lst = shows()
+        res, changed = fn(lst)
+        if changed:
+            save_json(SHOWS_F, lst)
+        return res
+
+def mutate_wishes(fn):
+    with file_lock("wish"):
+        wl = load_json(WISH_F, {})
+        if not isinstance(wl, dict): wl = {}
+        res, changed = fn(wl)
+        if changed:
+            save_json(WISH_F, wl)
+        return res
+
+def already_have_video(show, s, e, quality_prefix=None):
+    """NAS 上已有该集有效完整视频文件则跳过 (排除 .aria2 未完成文件，兼容重命名后的无分辨率后缀文件及降级策略)"""
     d = os.path.join(CFG["media_root"], show)
     if not os.path.isdir(d): return False
-    for f in os.listdir(d):
+    strict_4k = (
+        quality_prefix == "2160"
+        or (quality_prefix is None and CFG.get("wanted_quality") == "2160p"
+            and "1080p" not in (CFG.get("quality_fallback") or []))
+    )
+    try:
+        entries = os.listdir(d)
+    except Exception:
+        return False
+    for f in entries:
+        if f.endswith(".aria2") or not is_video(f):
+            continue
         m = ep_from_name(f)
-        if m == (s, e) and quality_prefix in f: return True
+        if m != (s, e):
+            continue
+        full = os.path.join(d, f)
+        if os.path.exists(full + ".aria2"):
+            continue
+        try:
+            if os.path.getsize(full) < 50 * MB:
+                continue
+        except OSError:
+            continue
+        if strict_4k and re.search(r"\b(1080p|720p|480p)\b", f, re.I) and not RE_Q2160.search(f):
+            continue
+        return True
     return False
 
 # ---------------------------------------------------------------- 提交
@@ -1614,15 +1956,15 @@ def submit(res, label, parent_path, wanted_eps=None, min_mb=None):
 
     res_data = resolved.get("data") if isinstance(resolved.get("data"), dict) else {}
     files = resolved.get("files") or res_data.get("files") or []
+    raw_has_files = bool(files)
     total_size = resolved.get("totalSize") or res_data.get("totalSize") or 0
     title_cloud = resolved.get("title") or res_data.get("title") or ""
 
-    # 单文件磁力兜底: 光鸭 resolve 后 files 可能为空，但 title/totalSize 明确代表单文件
+    # 单文件磁力兜底: 光鸭 resolve 后 files 可能为空，但 title/totalSize 明确代表单文件 (注意句点分隔片名如 Movie.2160p 的 splitext 后缀为 .2160p)
     if not files and total_size >= (min_mb or CFG["min_video_mb"]) * MB:
         single_title = title_cloud or label
-        if is_video(single_title) or (not os.path.splitext(single_title)[1] and (is_video(res.get("title") or "") or parse_title(res.get("title") or "").get("quality") in ("2160p", "1080p", "720p"))):
-            if not os.path.splitext(single_title)[1]:
-                single_title = f"{single_title}.mkv"
+        if is_video(single_title) or (not is_non_video_artifact(single_title) and (is_video(res.get("title") or "") or parse_title(res.get("title") or "").get("quality") in ("2160p", "1080p", "720p", "other"))):
+            single_title = ensure_video_ext(single_title)
             files = [{
                 "fileIndex": 0,
                 "fileName": single_title,
@@ -1634,11 +1976,11 @@ def submit(res, label, parent_path, wanted_eps=None, min_mb=None):
             and (f.get("fileSize") or 0) >= (min_mb or CFG["min_video_mb"]) * MB
             and "sample" not in (f.get("fileName") or "").lower()]
 
-    # 若过滤为空，但有且仅有一个大文件且无扩展名，兜底视为视频文件
+    # 若过滤为空，但有且仅有一个大文件且非字幕/压缩包/图片等非视频后缀，兜底视为无后缀视频文件
     if not vids and len(files) == 1 and (files[0].get("fileSize") or 0) >= (min_mb or CFG["min_video_mb"]) * MB:
         fn0 = files[0].get("fileName") or ""
-        if not os.path.splitext(fn0)[1]:
-            files[0]["fileName"] = f"{fn0}.mkv"
+        if not is_non_video_artifact(fn0):
+            files[0]["fileName"] = ensure_video_ext(fn0)
             vids = [files[0]]
 
     # 格式白名单: 用真实文件扩展名做二次确认(标题可能没标格式)
@@ -1656,12 +1998,13 @@ def submit(res, label, parent_path, wanted_eps=None, min_mb=None):
         kept = [f for f in vids if (f.get("fileSize") or 0) <= hi * 1024 ** 3]
         if kept: vids = kept
     if wanted_eps:
-        picked = [f for f in vids if ep_from_name(f.get("fileName") or "") in wanted_eps]
+        wanted_set = {tuple(x) for x in wanted_eps if isinstance(x, (list, tuple)) and len(x) >= 2}
+        picked = [f for f in vids if ep_from_name(f.get("fileName") or "") in wanted_set]
         if picked: vids = picked
     if not vids:
         raise RuntimeError(f"资源中无可选视频文件(>={CFG['min_video_mb']}MB): {[f.get('fileName') for f in files][:5]}")
     # 注意: 若原始 resolve 结果中 files 为空 (单文件磁力)，光鸭 API 不接受 fileIndexes 参数 (传 [0] 会报错误码 112: 参数错误)
-    idxs = [f["fileIndex"] for f in vids] if (files and len(files) > 0) else None
+    idxs = [f["fileIndex"] for f in vids if "fileIndex" in f] if raw_has_files else None
 
     # 确定目标文件名后缀并保持完整扩展名 (彻底解决光鸭网盘和落地 NAS 无后缀名问题)
     vid_ext = ""
@@ -1674,11 +2017,7 @@ def submit(res, label, parent_path, wanted_eps=None, min_mb=None):
 
     clean_lbl = sanitize(label)
     if idxs is None or len(vids) == 1:
-        lbl_ext = os.path.splitext(clean_lbl)[1].lower()
-        if not lbl_ext or lbl_ext not in (".mkv", ".mp4", ".ts", ".avi", ".mov", ".wmv"):
-            cloud_name = f"{clean_lbl}{vid_ext}"
-        else:
-            cloud_name = clean_lbl
+        cloud_name = ensure_video_ext(clean_lbl, vid_ext)
     else:
         cloud_name = clean_lbl
 
@@ -1692,48 +2031,60 @@ def phase_cloud(st):
     cloud_items = [t for t in st.get("tasks", {}).values() if t.get("stage") == "cloud"]
     if not cloud_items:
         return
-    tasks = {str(t.get("taskId")): t for t in gy_cloud_tasks() if t.get("taskId") is not None}
+    cloud_list = gy_cloud_tasks(pages=5, strict=True)
+    if cloud_list is None:
+        # 光鸭离线或登录态失效时跳过本轮，绝不误判云任务丢失
+        return
+    tasks = {str(t.get("taskId")): t for t in cloud_list if t.get("taskId") is not None}
     for k, t in list(st["tasks"].items()):
-        if t["stage"] != "cloud": continue
-        ct = tasks.get(str(t.get("cloudTaskId")))
-        if not ct:
-            found = [c for c in tasks.values()
-                     if t.get("hash") and t["hash"] in (c.get("res") or "").upper()]
-            ct = found[0] if found else None
-            if ct: t["cloudTaskId"] = str(ct.get("taskId"))
-        if not ct:
-            if time.time() - t.get("added", 0) > 86400:
-                t["stage"] = "failed"; t["error"] = "云任务列表中未找到(24h)"
-                event(f"失败 {t['label']}: 云任务丢失")
-            continue
-        # 异常状态判定: status=3 代表云端出错(如 errCode 112: 参数错误, 或离线下载失败)
-        if ct.get("status") == 3:
-            err_msg = ct.get("errMsg") or f"错误码 {ct.get('errCode')}"
-            t["stage"] = "failed"; t["error"] = f"云端任务失败: {err_msg}"
-            event(f"失败 {t['label']}: 云端任务失败({err_msg})")
-            continue
-        # 完成判定: progress 可能是 None(新版API不下发) → 以目录内或文件自身是否可下载为准
-        prog = ct.get("progress")
-        done = False
-        if prog is not None:
-            try:
-                done = float(str(prog).rstrip("%").strip()) >= 100.0
-            except Exception:
-                done = False
-        fid = ct.get("fileId")
-        if not done and fid:
-            try:
-                # 若任务本身为单文件直落，或者目录下已有完成的视频文件
-                vids = walk_videos(fid, default_name=ct.get("fileName") or t.get("label"), default_size=ct.get("totalSize") or 0)
-                done = bool(vids)
-            except Exception:
-                done = False
-        if done and fid:
-            t["cloudFileId"] = fid
-            start_nas_for_task(st, k, t, fallback_name=ct.get("fileName") or t.get("label"), fallback_size=ct.get("totalSize") or 0)
-        elif time.time() - t.get("added", 0) > CFG["cloud_stale_hours"] * 3600:
-            t["stage"] = "failed"; t["error"] = f"云任务超时 progress={prog}"
-            event(f"失败 {t['label']}: 云任务超时")
+        if t.get("stage") != "cloud": continue
+        try:
+            ct = tasks.get(str(t.get("cloudTaskId")))
+            if not ct:
+                found = [c for c in tasks.values()
+                         if t.get("hash") and t["hash"] in (c.get("res") or "").upper()]
+                ct = found[0] if found else None
+                if ct: t["cloudTaskId"] = str(ct.get("taskId"))
+            if not ct:
+                if time.time() - t.get("added", 0) > 86400:
+                    t["stage"] = "failed"; t["error"] = "云任务列表中未找到(24h)"
+                    event(f"失败 {t['label']}: 云任务丢失")
+                continue
+            # 异常状态判定: status=3 代表云端出错(如 errCode 112: 参数错误, 或离线下载失败)
+            if ct.get("status") == 3:
+                err_msg = ct.get("errMsg") or f"错误码 {ct.get('errCode')}"
+                t["stage"] = "failed"; t["error"] = f"云端任务失败: {err_msg}"
+                event(f"失败 {t['label']}: 云端任务失败({err_msg})")
+                continue
+            # 完成判定: progress 可能是 None(新版API不下发) → 以目录内或文件自身是否可下载为准
+            prog = ct.get("progress")
+            done = ct.get("status") == 2
+            if not done and prog is not None:
+                try:
+                    done = float(str(prog).rstrip("%").strip()) >= 100.0
+                except Exception:
+                    done = False
+            fid = ct.get("fileId")
+            if not done and fid:
+                try:
+                    # 若任务本身为单文件直落，或者目录下已有完成的视频文件
+                    vids = walk_videos(fid, default_name=ct.get("fileName") or t.get("label"), default_size=ct.get("totalSize") or 0)
+                    done = bool(vids)
+                except Exception:
+                    done = False
+            if done and fid:
+                t["cloudFileId"] = fid
+                start_nas_for_task(st, k, t, fallback_name=ct.get("fileName") or t.get("label"), fallback_size=ct.get("totalSize") or 0)
+            elif time.time() - t.get("added", 0) > CFG["cloud_stale_hours"] * 3600:
+                t["stage"] = "failed"; t["error"] = f"云任务超时 progress={prog}"
+                event(f"失败 {t['label']}: 云任务超时")
+        except Exception as e:
+            t["cloud_advance_retries"] = t.get("cloud_advance_retries", 0) + 1
+            log_throttled(f"cloud_adv_{k}", f"⚠️ 推进云任务 {t.get('label')} 异常 (第{t['cloud_advance_retries']}次): {e}", interval=300)
+            if t["cloud_advance_retries"] > 6:
+                t["stage"] = "failed"
+                t["error"] = f"启动NAS拉取连续失败: {e}"
+                event(f"失败 {t.get('label')}: {t['error']}")
 
 def walk_videos(fid, depth=0, default_name=None, default_size=0):
     """递归云盘目录, 返回 [(fileId, fileName, size)]。若 fid 本身即为单文件直链，直接返回单文件元组。"""
@@ -1744,10 +2095,7 @@ def walk_videos(fid, depth=0, default_name=None, default_size=0):
         # 如果列不出子项，探测该 fid 是否自身就是可下载的文件直链
         try:
             if gy_download_url(fid):
-                name = default_name or f"file_{fid}.mkv"
-                root_n, ext_n = os.path.splitext(name)
-                if not ext_n or ext_n.lower() not in (".mkv", ".mp4", ".ts", ".avi", ".mov", ".wmv"):
-                    name = f"{root_n}.mkv"
+                name = ensure_video_ext(default_name or f"file_{fid}.mkv")
                 return [(fid, name, default_size)]
         except Exception:
             pass
@@ -1759,9 +2107,9 @@ def walk_videos(fid, depth=0, default_name=None, default_size=0):
             sz = e.get("fileSize") or 0
             if is_video(fn):
                 out.append((e["fileId"], fn, sz))
-            elif not os.path.splitext(fn)[1] and sz >= CFG["min_video_mb"] * MB:
-                # 兼容旧版本上传无扩展名的视频文件
-                out.append((e["fileId"], f"{fn}.mkv", sz))
+            elif not is_non_video_artifact(fn) and sz >= CFG["min_video_mb"] * MB:
+                # 兼容旧版本或句点分隔片名上传后缺少视频后缀的大体积文件
+                out.append((e["fileId"], ensure_video_ext(fn), sz))
         else:
             out += walk_videos(e["fileId"], depth + 1)
     return out
@@ -1775,35 +2123,43 @@ def start_nas_for_task(st, k, t, fallback_name=None, fallback_size=0):
             return
         t["stage"] = "failed"; t["error"] = "云目录中无视频文件"
         event(f"失败 {t['label']}: 云目录无视频"); return
-    # 选片: 单集任务取最大文件; 整季/多文件取全部>min
+    # 选片: 单集任务取目标集数(注意 JSON 反序列化后 wanted 为 list[list]，必须归一化为 set[tuple]); 电影取最大主视频
     vids.sort(key=lambda v: -v[2])
     if t["kind"] == "tv" and len(vids) > 1 and t.get("wanted"):
-        picked = [v for v in vids if ep_from_name(v[1]) in t["wanted"]] or vids
+        wanted_set = {tuple(x) for x in t["wanted"] if isinstance(x, (list, tuple)) and len(x) >= 2}
+        picked = [v for v in vids if ep_from_name(v[1]) in wanted_set] or [vids[0]]
     else:
         picked = [vids[0]]
     if t["kind"] == "movie" and len(vids) > 1:
         picked = [vids[0]]
     target = t["nas_dir"]
     os.makedirs(target, exist_ok=True)
-    os.chmod(target, 0o777)
+    try:
+        os.chmod(target, 0o777)
+    except OSError:
+        pass
     t["nas"] = []
     for fid, fname, size in picked:
-        # 严格保证下载到 NAS 的文件名包含合法视频后缀！
-        root_fn, ext_fn = os.path.splitext(fname)
-        if not ext_fn or ext_fn.lower() not in (".mkv", ".mp4", ".ts", ".avi", ".mov", ".wmv"):
-            fname = f"{root_fn}.mkv"
+        # 严格保证下载到 NAS 的文件名包含合法视频后缀，且绝不截断句点分隔的季集号/分辨率词！
+        fname = ensure_video_ext(fname)
         clean_fname = sanitize(fname)
         out = os.path.join(target, clean_fname)
         if (os.path.exists(out) and not os.path.exists(out + ".aria2")
                 and os.path.getsize(out) >= size * 0.95 and size > 0):
-            continue  # 已完整存在
-        # 中断残留(prealloc 全尺寸但无下载进程): 删掉让 aria2 从头下, 否则可能秒完但内容是空的
-        if os.path.exists(out + ".aria2"):
-            try: os.remove(out); os.remove(out + ".aria2")
-            except Exception: pass
+            t["nas"].append({"nasTaskId": "", "file": out, "size": size, "fileId": fid, "pre_done": True})
+            continue  # 已完整存在(仍记入 t["nas"] 以便后续补字幕)
+        # 中断残留(prealloc 全尺寸但无活跃下载进程): 仅当 .aria2 超过 10 分钟未刷新时才清理重下，绝不误删正在写入的大文件
+        aria2_f = out + ".aria2"
+        if os.path.exists(aria2_f):
+            try:
+                if time.time() - os.path.getmtime(aria2_f) > 600:
+                    if os.path.exists(out): os.remove(out)
+                    os.remove(aria2_f)
+            except Exception:
+                pass
         tid = gy_nas_start(fid, clean_fname, target)
         t["nas"].append({"nasTaskId": tid, "file": out, "size": size, "fileId": fid})
-    if not t["nas"]:
+    if all(x.get("pre_done") for x in t["nas"]):
         finish_task(st, k, t)
         return
     t["stage"] = "nas"
@@ -1814,90 +2170,140 @@ def phase_nas(st):
     nas_items = [t for t in st.get("tasks", {}).values() if t.get("stage") == "nas"]
     if not nas_items:
         return
-    transfers = gy_transfers()
+    transfers = gy_transfers(strict=True)
+    if transfers is None:
+        # 光鸭接口不可达或未登录时跳过本轮，避免误判 NAS 下载失败或误删正在传输的文件
+        return
     for k, t in list(st["tasks"].items()):
-        if t["stage"] != "nas": continue
-        all_completed = True
-        has_failed = False
-        target_dir = t.get("nas_dir")
+        if t.get("stage") != "nas": continue
+        try:
+            all_completed = True
+            has_failed = False
+            target_dir = t.get("nas_dir")
+            task_ep = tuple(t["ep"]) if (t.get("kind") == "tv" and isinstance(t.get("ep"), (list, tuple)) and len(t["ep"]) >= 2) else None
 
-        for n in t.get("nas", []):
-            tr = transfers.get(str(n.get("nasTaskId"))) or {}
-            st_status = str(tr.get("status") or "").lower()
-            st_pct = tr.get("percent")
-            try:
-                prog_val = float(str(tr.get("progress") or 0).rstrip("%").strip())
-            except Exception:
-                prog_val = 0.0
+            for n in t.get("nas", []):
+                if n.get("pre_done"):
+                    continue
+                nid = str(n.get("nasTaskId") or "")
+                in_transfers = bool(nid and nid in transfers)
+                tr = transfers.get(nid) if in_transfers else {}
+                st_status = str(tr.get("status") if tr.get("status") is not None else "").lower().strip()
+                st_pct = tr.get("percent")
+                try:
+                    prog_val = float(str(tr.get("progress") or 0).rstrip("%").strip())
+                except Exception:
+                    prog_val = 0.0
 
-            # 1. 显式完成状态检测 (支持各类 Guangya 返回形式: completed, done, success, 2, 或 percent 100)
-            is_tr_done = (st_status in ("completed", "complete", "finished", "done", "success", "2")
-                          or st_pct == 100 or prog_val >= 100.0)
+                if in_transfers:
+                    # 1. 显式完成状态检测
+                    is_tr_done = (st_status in ("completed", "complete", "finished", "done", "success", "2")
+                                  or st_pct == 100 or prog_val >= 100.0)
+                    if is_tr_done:
+                        continue
+                    # 2. 显式失败状态检测
+                    if st_status in ("failed", "cancelled", "canceled", "error", "3", "-1"):
+                        has_failed = True
+                        all_completed = False
+                        continue
+                    # 3. 只要任务仍在 transfers 队列中且非完成/非失败 (含 downloading/pending/paused/queued/0/1 等任意中间态)，均视为传输进行中！
+                    all_completed = False
+                    continue
 
-            if is_tr_done:
-                continue
+                # 4. transfers 中确已无该任务 (Guangya 已将完成任务移出 transfers 队列，或者服务重启)
+                path = n.get("file")
+                # 若本地 .aria2 控制文件最近仍在活跃更新 (<10 分钟)，说明底层 aria2c 正在写入，继续等待
+                if path and os.path.exists(path + ".aria2"):
+                    try:
+                        if time.time() - os.path.getmtime(path + ".aria2") < 600:
+                            all_completed = False
+                            continue
+                    except OSError:
+                        pass
 
-            # 2. 显式失败检测
-            if st_status in ("failed", "cancelled", "error"):
-                has_failed = True
-                all_completed = False
-                continue
+                file_found = False
 
-            # 3. 正在下载中状态
-            if st_status in ("downloading", "getting_url", "pending", "active", "waiting"):
-                all_completed = False
-                continue
-
-            # 4. transfers 中已无该任务 (Guangya 已将完成任务移出 transfers 队列，或者服务重启)
-            # 此时检查 NAS 本地磁盘实际文件是否存在并完整
-            path = n.get("file")
-            file_found = False
-
-            # (a) 首先检查登记的绝对路径
-            if path and os.path.exists(path) and not os.path.exists(path + ".aria2"):
-                sz = os.path.getsize(path)
-                expected = n.get("size", 0)
-                if not expected or sz >= expected * 0.95:
-                    file_found = True
-
-            # (b) 若登记路径未直接匹配，在 target_dir 中查找匹配的物理落地视频
-            if not file_found and target_dir and os.path.isdir(target_dir):
-                base_name = os.path.splitext(os.path.basename(path))[0] if path else ""
-                for candidate in os.listdir(target_dir):
-                    if candidate.endswith(".aria2"): continue
-                    cand_path = os.path.join(target_dir, candidate)
-                    if not os.path.isfile(cand_path): continue
-                    cand_size = os.path.getsize(cand_path)
+                # (a) 首先检查登记的绝对路径
+                if path and os.path.exists(path) and not os.path.exists(path + ".aria2") and is_video(path):
+                    sz = os.path.getsize(path)
                     expected = n.get("size", 0)
-                    if (base_name and base_name.lower() in candidate.lower()) or (expected and cand_size >= expected * 0.95):
-                        n["file"] = cand_path
+                    if (expected and sz >= expected * 0.95) or (not expected and sz >= 50 * MB):
                         file_found = True
-                        break
 
-            if file_found:
+                # (b) 若登记路径未直接匹配，在 target_dir 中精确查找同名/同集的完整视频文件 (绝不跨集误匹配同目录其他剧集！)
+                if not file_found and target_dir and os.path.isdir(target_dir):
+                    base_name = os.path.splitext(os.path.basename(path))[0] if path else ""
+                    expected_ep = task_ep or ep_from_name(base_name)
+                    for candidate in os.listdir(target_dir):
+                        if candidate.endswith(".aria2") or not is_video(candidate):
+                            continue
+                        cand_path = os.path.join(target_dir, candidate)
+                        if not os.path.isfile(cand_path) or os.path.exists(cand_path + ".aria2"):
+                            continue
+                        cand_size = os.path.getsize(cand_path)
+                        expected = n.get("size", 0)
+                        size_match = (expected and cand_size >= expected * 0.95) or (not expected and cand_size >= 50 * MB)
+                        if not size_match:
+                            continue
+                        if expected_ep:
+                            if ep_from_name(candidate) == expected_ep:
+                                n["file"] = cand_path
+                                file_found = True
+                                break
+                        elif (base_name and base_name.lower() in candidate.lower()) or (t.get("kind") == "movie" and expected and cand_size >= expected * 0.95):
+                            n["file"] = cand_path
+                            file_found = True
+                            break
+
+                if file_found:
+                    continue
+                else:
+                    has_failed = True
+                    all_completed = False
+
+            if has_failed:
+                t["retries"] = t.get("retries", 0) + 1
+                if t["retries"] <= 3:
+                    log(f"⚠️ NAS下载未检测到完成，重试 {t['label']} (第{t['retries']}/3次)")
+                    start_nas_for_task(st, k, t)
+                else:
+                    t["stage"] = "failed"
+                    t["error"] = "NAS下载失败(重试3次未检测到落地文件)"
+                    event(f"失败 {t['label']}: NAS下载失败")
                 continue
-            else:
-                has_failed = True
-                all_completed = False
 
-        if has_failed:
-            t["retries"] = t.get("retries", 0) + 1
-            if t["retries"] <= 3:
-                log(f"⚠️ NAS下载未检测到完成，重试 {t['label']} (第{t['retries']}/3次)")
-                start_nas_for_task(st, k, t)
-            else:
-                t["stage"] = "failed"
-                t["error"] = "NAS下载失败(重试3次未检测到落地文件)"
-                event(f"失败 {t['label']}: NAS下载失败")
-            continue
+            if all_completed:
+                finish_task(st, k, t)
+        except Exception as e:
+            log_throttled(f"nas_adv_{k}", f"⚠️ 推进NAS任务 {t.get('label')} 异常: {e}", interval=300)
 
-        if all_completed:
-            finish_task(st, k, t)
+def _match_movie_wish(t, wk, w):
+    w_name_key = show_key(w.get("name", ""))
+    if t.get("wish_key") and (wk == t["wish_key"] or w_name_key == t["wish_key"]):
+        return True
+    aliases = {show_key(a) for a in (t.get("movie_aliases") or []) if a}
+    if wk in aliases or w_name_key in aliases:
+        return True
+    lbl_key = show_key(t.get("label", ""))
+    return bool(lbl_key and (w_name_key == lbl_key or wk == lbl_key))
 
 def finish_task(st, k, t):
     t["stage"] = "done"  # 1. 率先置为 done，绝不会因为字幕失败被篡改为 failed！
     t["done_at"] = time.time()
-    st["waiting"].pop(t.get("show") or "", None)
+    if t.get("kind") == "tv" and t.get("show"):
+        sh_name = t["show"]
+        if isinstance(st.get("waiting", {}).get(sh_name), dict) and t.get("ep"):
+            ep_s, ep_e = t["ep"][0], t["ep"][1]
+            st["waiting"][sh_name].pop(f"S{ep_s:02d}E{ep_e:02d}", None)
+            if not st["waiting"][sh_name]:
+                st["waiting"].pop(sh_name, None)
+        else:
+            st["waiting"].pop(sh_name, None)
+    elif t.get("kind") == "movie":
+        for alias in [t.get("wish_key"), *(t.get("movie_aliases") or [])]:
+            if alias:
+                st["waiting"].pop(alias, None)
+                st["waiting"].pop(show_key(alias), None)
 
     # 2. 尝试提取/下载字幕（即使出错也不影响主任务入库）
     subs = []
@@ -1914,24 +2320,64 @@ def finish_task(st, k, t):
     except Exception as e:
         log(f"字幕处理外层异常: {e}")
 
-    # 3. 剧集 / 电影 心愿单状态持久化
+    # 3. 剧集 / 电影 心愿单状态持久化 (支持并发批量完成时的连续集数安全推进，防止后一集先完成跳过失败的前一集)
     try:
         if t.get("kind") == "tv" and t.get("show"):
-            cur_shows = shows()
-            for sh in cur_shows:
-                if show_key(sh["name"]) == t["show"]:
-                    s, e = t.get("ep", (0, 0))
-                    if (s, e) > tuple(sh.get("last", (0, 0))):
-                        sh["last"] = [s, e]
-                        save_shows(cur_shows)
-                    break
+            show_name = t["show"]
+            done_eps = {
+                tuple(tk["ep"])
+                for tk in st.get("tasks", {}).values()
+                if tk.get("kind") == "tv" and tk.get("show") == show_name
+                and tk.get("stage") == "done" and isinstance(tk.get("ep"), (list, tuple)) and len(tk["ep"]) >= 2
+            }
+            for w_ep in (t.get("wanted") or []):
+                if isinstance(w_ep, (list, tuple)) and len(w_ep) >= 2:
+                    done_eps.add((int(w_ep[0]), int(w_ep[1])))
+            s, e = tuple(t.get("ep", (0, 0)))
+            if s > 0 and e > 0:
+                done_eps.add((s, e))
+                def _upd_show(cur_shows):
+                    changed = False
+                    for sh in cur_shows:
+                        if show_key(sh["name"]) != show_name:
+                            continue
+                        cur_s, cur_e = tuple(sh.get("last", (0, 0)))
+                        inflight_or_failed_earlier = any(
+                            tk.get("kind") == "tv" and tk.get("show") == show_name
+                            and tk.get("stage") in ("cloud", "nas", "failed")
+                            and isinstance(tk.get("ep"), (list, tuple)) and len(tk["ep"]) >= 2
+                            and int(tk["ep"][0]) == s and cur_e < int(tk["ep"][1]) < e
+                            and not already_have_video(show_name, s, int(tk["ep"][1]))
+                            for tk in st.get("tasks", {}).values()
+                        )
+                        if s > cur_s:
+                            adv_e = 0
+                            while (s, adv_e + 1) in done_eps or already_have_video(show_name, s, adv_e + 1):
+                                adv_e += 1
+                            new_last = [s, adv_e] if adv_e > 0 else ([s, e] if not inflight_or_failed_earlier else [s, 0])
+                            if tuple(new_last) > (cur_s, cur_e):
+                                sh["last"] = new_last
+                                changed = True
+                        elif s == cur_s and e > cur_e:
+                            adv_e = cur_e if inflight_or_failed_earlier else e
+                            while (s, adv_e + 1) in done_eps or already_have_video(show_name, s, adv_e + 1):
+                                adv_e += 1
+                            if adv_e > cur_e:
+                                sh["last"] = [s, adv_e]
+                                changed = True
+                        break
+                    return None, changed
+                mutate_shows(_upd_show)
         elif t.get("kind") == "movie":
-            wl = load_json(WISH_F, {})
-            for wk, w in wl.items():
-                if show_key(w.get("name", "")) == show_key(t.get("label", "")) or wk == show_key(t.get("label", "")):
-                    w["status"] = "done"
-                    save_json(WISH_F, wl)
-                    break
+            def _upd_wish(wl):
+                changed = False
+                for wk, w in wl.items():
+                    if _match_movie_wish(t, wk, w):
+                        w["status"] = "done"
+                        st["waiting"].pop(wk, None)
+                        changed = True
+                return None, changed
+            mutate_wishes(_upd_wish)
     except Exception as pe:
         log(f"状态更新持久化异常: {pe}")
 
@@ -1942,10 +2388,39 @@ def finish_task(st, k, t):
         except Exception: pass
 
 # ---------------------------------------------------------------- 搜新集与追踪
+def _collect_episode_candidates(results, target_s, min_e=0):
+    """收集目标季候选资源，支持单集(S01E05)、连集包(S01E05-E06)与整季包兜底"""
+    by_ep = {}
+    season_packs = []
+    for r in results:
+        p = parse_title(r["title"])
+        if p["bad"] or p["quality"] not in wanted_qualities():
+            continue
+        if not format_allowed(p) or not size_ok(r["size"] / (1024 ** 3)):
+            continue
+        if not lang_ok(p.get("langs") or set()):
+            continue
+        r["_p"] = p
+        if p["season"] == target_s and p["ep"] is not None:
+            ep_start = p["ep"]
+            ep_end = p["ep_end"] if (p["ep_end"] and p["ep_end"] >= ep_start) else ep_start
+            if ep_end <= min_e:
+                continue
+            for ep_num in range(max(ep_start, min_e + 1), ep_end + 1):
+                if ep_num not in by_ep or rank_key(r) < rank_key(by_ep[ep_num]):
+                    by_ep[ep_num] = r
+        elif p["season_pack"] == target_s and p["ep"] is None:
+            season_packs.append(r)
+    # 若该季仅发布了整季合集包而无任何单集种子(常见于流媒体一次性放出整季)，用最优整季包尝试下一集提取
+    if not by_ep and season_packs:
+        best_pack = min(season_packs, key=rank_key)
+        by_ep[min_e + 1] = best_pack
+    return by_ep
+
 def search_new_episodes(st, dry=False):
     submitted = 0
     cur_shows = shows()
-    shows_changed = False
+    season_updates = {}
     for sh in cur_shows:
         if not sh.get("enabled", True): continue
         name = show_key(sh["name"])
@@ -1953,52 +2428,42 @@ def search_new_episodes(st, dry=False):
         if last_s == 0:
             last_s = 1
             last_e = 0
-            sh["last"] = [1, 0]
-            shows_changed = True
+            season_updates[name] = [1, 0]
         try:
             results = jackett_search(f"{sh['name']} S{last_s:02d}", category=5000)
         except Exception as e:
             log(f"搜索失败 {name}: {e}"); continue
-        by_ep = {}
-        for r in results:
-            p = parse_title(r["title"])
-            if p["bad"] or p["season"] != last_s or not p["ep"]:
-                continue
-            if p["quality"] not in wanted_qualities(): continue
-            if not format_allowed(p) or not size_ok(r["size"] / (1024 ** 3)): continue
-            if not lang_ok(p.get("langs") or set()): continue
-            if (p["ep"],) <= (last_e,): continue
-            r["_p"] = p
-            if p["ep"] not in by_ep or rank_key(r) < rank_key(by_ep[p["ep"]]):
-                by_ep[p["ep"]] = r
-        wanted = [e for e in sorted(by_ep) if e > last_e and not already_have_video(name, last_s, e)]
-        # 排除已提交
-        queued = {t.get("ep", (0, 0))[1] for t in st["tasks"].values()
-                  if t.get("show") == name and t.get("stage") in ("cloud", "nas")}
-        wanted = [e for e in wanted if e not in queued]
+        by_ep = _collect_episode_candidates(results, last_s, min_e=last_e)
+        # 排除本地已有或任务队列中已在途/已完成(含乱序先完成的后序集)的集数
+        existing_eps = set()
+        for t in st["tasks"].values():
+            if t.get("show") == name and t.get("stage") in ("cloud", "nas", "done"):
+                if isinstance(t.get("ep"), (list, tuple)) and len(t["ep"]) >= 2 and int(t["ep"][0]) == last_s:
+                    existing_eps.add(int(t["ep"][1]))
+                for w_ep in (t.get("wanted") or []):
+                    if isinstance(w_ep, (list, tuple)) and len(w_ep) >= 2 and int(w_ep[0]) == last_s:
+                        existing_eps.add(int(w_ep[1]))
+        wanted = [e for e in sorted(by_ep)
+                  if e > last_e and e not in existing_eps and not already_have_video(name, last_s, e)]
 
         # 跨季探测: 若当前季无新集且已有进度(last_e > 0)，自动探测下一季第1集上线
         if not wanted and last_e > 0:
             next_s = last_s + 1
             try:
                 next_results = jackett_search(f"{sh['name']} S{next_s:02d}", category=5000)
-                next_by_ep = {}
-                for r in next_results:
-                    p = parse_title(r["title"])
-                    if p["bad"] or p["season"] != next_s or not p["ep"]: continue
-                    if p["quality"] not in wanted_qualities(): continue
-                    if not format_allowed(p) or not size_ok(r["size"] / (1024 ** 3)): continue
-                    if not lang_ok(p.get("langs") or set()): continue
-                    r["_p"] = p
-                    if p["ep"] not in next_by_ep or rank_key(r) < rank_key(next_by_ep[p["ep"]]):
-                        next_by_ep[p["ep"]] = r
-                next_wanted = [e for e in sorted(next_by_ep) if not already_have_video(name, next_s, e)]
+                next_by_ep = _collect_episode_candidates(next_results, next_s, min_e=0)
+                next_existing = {
+                    int(t["ep"][1]) for t in st["tasks"].values()
+                    if t.get("show") == name and t.get("stage") in ("cloud", "nas", "done")
+                    and isinstance(t.get("ep"), (list, tuple)) and len(t["ep"]) >= 2 and int(t["ep"][0]) == next_s
+                }
+                next_wanted = [e for e in sorted(next_by_ep)
+                               if e not in next_existing and not already_have_video(name, next_s, e)]
                 if next_wanted:
                     log(f"🎉 检测到 {name} 新一季上线 (S{next_s:02d}E{next_wanted[0]:02d})，自动转入第 {next_s} 季追踪")
                     last_s = next_s
                     last_e = 0
-                    sh["last"] = [next_s, 0]
-                    shows_changed = True
+                    season_updates[name] = [next_s, 0]
                     by_ep = next_by_ep
                     wanted = next_wanted
             except Exception as ex_next:
@@ -2040,25 +2505,36 @@ def search_new_episodes(st, dry=False):
                 r = by_ep[e]
                 print(f"   S{last_s:02d}E{e:02d} ← {r['title'][:60]} ({r['seeders']}seeds, {r['size']//MB}MB, {r['idx']})")
             continue
+        submitted_sigs = set()
         for e in wanted:
             if submitted >= CFG["max_submit_per_run"]:
                 log(f"{name}: 本轮提交已达上限({CFG['max_submit_per_run']}), E{e:02d} 等下轮")
                 break
             r = by_ep[e]
-            label = f"{name} S{last_s:02d}E{e:02d}"
+            sig = (r.get("infohash") or r.get("magnet") or r.get("link") or r.get("title") or "").strip().upper()
+            if sig and sig in submitted_sigs:
+                continue
+            # 若同一个多集包覆盖本批多个目标集，合并进单次云任务拉取，避免重复创建相同离线任务
+            covered_eps = [ep_x for ep_x in wanted
+                           if (by_ep[ep_x].get("infohash") or by_ep[ep_x].get("magnet") or by_ep[ep_x].get("link") or by_ep[ep_x].get("title") or "").strip().upper() == sig] if sig else [e]
+            max_e = max(covered_eps)
+            label = f"{name} S{last_s:02d}E{e:02d}" if len(covered_eps) == 1 else f"{name} S{last_s:02d}E{min(covered_eps):02d}-E{max_e:02d}"
             try:
-                tid, magnet, vids = submit(r, label, [CFG["cloud_root"], name], wanted_eps={(last_s, e)})
+                wanted_tuples = [(last_s, ep_x) for ep_x in covered_eps]
+                tid, magnet, vids = submit(r, label, [CFG["cloud_root"], name], wanted_eps=set(wanted_tuples))
                 k = f"t{int(time.time()*1000)}-{e}"
                 ih = extract_infohash(magnet)
-                st["tasks"][k] = {"kind": "tv", "show": name, "season": last_s, "ep": [last_s, e],
-                                  "label": label, "cloudTaskId": str(tid), "hash": ih,
+                st["tasks"][k] = {"kind": "tv", "show": name, "season": last_s, "ep": [last_s, max_e],
+                                  "label": label, "cloudTaskId": str(tid), "hash": ih, "idx": r.get("idx", ""),
                                   "nas_dir": os.path.join(CFG["media_root"], name),
                                   "sub_hint": f"{sh['name']} S{last_s:02d}E{e:02d}",
-                                  "added": time.time(), "stage": "cloud", "wanted": [(last_s, e)]}
+                                  "added": time.time(), "stage": "cloud", "wanted": wanted_tuples}
                 if ih: st["processed"].append(ih)
+                if sig: submitted_sigs.add(sig)
                 # 成功提交后，立即清除 waiting 中针对该集的等待/失败记录
                 if name in st.get("waiting", {}) and isinstance(st["waiting"][name], dict):
-                    st["waiting"][name].pop(f"S{last_s:02d}E{e:02d}", None)
+                    for ep_x in covered_eps:
+                        st["waiting"][name].pop(f"S{last_s:02d}E{ep_x:02d}", None)
                     if not st["waiting"][name]:
                         st["waiting"].pop(name, None)
                 submitted += 1
@@ -2067,39 +2543,68 @@ def search_new_episodes(st, dry=False):
             except Exception as ex:
                 log(f"提交失败 {label}: {ex}")
                 st["waiting"].setdefault(name, {})[f"S{last_s:02d}E{e:02d}"] = f"提交失败: {ex}"
-    if shows_changed and not dry:
-        save_shows(cur_shows)
+    if season_updates and not dry:
+        def _apply_season_updates(lst):
+            ch = False
+            for sh in lst:
+                sk = show_key(sh["name"])
+                if sk in season_updates and tuple(sh.get("last", [0, 0])) < tuple(season_updates[sk]):
+                    sh["last"] = season_updates[sk]
+                    ch = True
+            return None, ch
+        mutate_shows(_apply_season_updates)
+
+def _has_complete_movie_video(dir_path):
+    if not dir_path or not os.path.isdir(dir_path):
+        return False
+    try:
+        for f in os.listdir(dir_path):
+            if f.endswith(".aria2") or not is_video(f):
+                continue
+            full = os.path.join(dir_path, f)
+            if os.path.isfile(full) and not os.path.exists(full + ".aria2") and os.path.getsize(full) >= 50 * MB:
+                return True
+    except Exception:
+        pass
+    return False
 
 def search_movies(st, dry=False):
     """周期追踪心愿单中未完成的电影：搜索 2160p 资源，上线即自动提交下载"""
     wl = load_json(WISH_F, {})
     if not wl: return
-    changed = False
+    status_updates = {}
     submitted = 0
     for key, item in list(wl.items()):
         name = item.get("name", "").strip()
         kind = item.get("kind", "auto")
         if not name: continue
         if kind == "tv" or is_tv_query(name): continue
-        if item.get("status") in ("done", "downloading"): continue
+        if item.get("status") == "done": continue
 
         clean_name = show_key(name)
-        movie_dir = os.path.join(CFG["media_root"], "电影", clean_name)
-        if os.path.isdir(movie_dir):
-            vids = [f for f in os.listdir(movie_dir) if is_video(f)]
-            if vids:
-                item["status"] = "done"
-                changed = True
-                continue
+        trans_title, _ = cn2en(name)
+        en_name = show_key(trans_title) if trans_title else clean_name
+        aliases = sorted({clean_name, en_name} - {""})
 
-        in_tasks = any(t.get("kind") == "movie" and clean_name in show_key(t.get("label", ""))
-                       and t.get("stage") in ("cloud", "nas") for t in st["tasks"].values())
-        if in_tasks:
-            item["status"] = "downloading"
-            changed = True
+        # 同时检查中文片名目录与英文译名目录，彻底杜绝手动下载与心愿单追踪路径不一致引发二次重复下载
+        candidate_dirs = [os.path.join(CFG["media_root"], "电影", d_name) for d_name in dict.fromkeys([clean_name, en_name]) if d_name]
+        if any(_has_complete_movie_video(d) for d in candidate_dirs):
+            if item.get("status") != "done":
+                status_updates[key] = "done"
+            st["waiting"].pop(clean_name, None)
+            st["waiting"].pop(en_name, None)
             continue
 
-        trans_title, _ = cn2en(name)
+        in_tasks = any(
+            t.get("kind") == "movie" and t.get("stage") in ("cloud", "nas") and _match_movie_wish(t, key, item)
+            for t in st["tasks"].values()
+        )
+        if in_tasks:
+            if item.get("status") != "downloading":
+                status_updates[key] = "downloading"
+            continue
+
+        movie_dir = os.path.join(CFG["media_root"], "电影", en_name or clean_name)
         search_query = trans_title or name
         try:
             results = jackett_search(search_query, category=2000)
@@ -2114,8 +2619,8 @@ def search_movies(st, dry=False):
 
         if not target_res:
             st["waiting"][clean_name] = "未找到 4K 资源，等待上线中"
-            item["status"] = "waiting_4k"
-            changed = True
+            if item.get("status") != "waiting_4k":
+                status_updates[key] = "waiting_4k"
             continue
 
         if dry:
@@ -2128,27 +2633,36 @@ def search_movies(st, dry=False):
 
         label = clean_release(target_res["title"])
         try:
-            tid, magnet, vids = submit(target_res, label, [CFG["cloud_root"], "电影", clean_name])
+            tid, magnet, vids = submit(target_res, label, [CFG["cloud_root"], "电影", en_name or clean_name])
             k = f"t{int(time.time()*1000)}"
             ih = extract_infohash(magnet)
             st["tasks"][k] = {
                 "kind": "movie", "label": label, "cloudTaskId": str(tid),
-                "hash": ih, "nas_dir": movie_dir, "sub_hint": search_query[:40],
+                "hash": ih, "idx": target_res.get("idx", ""),
+                "wish_key": key, "movie_aliases": aliases,
+                "nas_dir": movie_dir, "sub_hint": search_query[:40],
                 "added": time.time(), "stage": "cloud"
             }
             if ih: st["processed"].append(ih)
             submitted += 1
-            item["status"] = "downloading"
-            changed = True
+            status_updates[key] = "downloading"
             st["waiting"].pop(clean_name, None)
+            st["waiting"].pop(en_name, None)
             event(f"电影自动追踪提交: {clean_name} ← {target_res['title'][:60]} ({target_res['idx']})")
             time.sleep(2)
         except Exception as ex:
             log(f"电影 {clean_name} 自动提交失败: {ex}")
             st["waiting"][clean_name] = f"提交失败: {ex}"
 
-    if changed and not dry:
-        save_json(WISH_F, wl)
+    if status_updates and not dry:
+        def _apply_wish_updates(cur_wl):
+            ch = False
+            for wk, new_st in status_updates.items():
+                if wk in cur_wl and cur_wl[wk].get("status") != new_st:
+                    cur_wl[wk]["status"] = new_st
+                    ch = True
+            return None, ch
+        mutate_wishes(_apply_wish_updates)
 
 def search_due(st):
     """判断本轮是否该跑「搜新集」。返回 (是否该跑, 说明)"""
@@ -2166,14 +2680,15 @@ def search_due(st):
     nxt = datetime.fromtimestamp(st["last_search"] + gap_h * 3600).strftime("%m-%d %H:%M")
     return False, f"距上次 {elapsed:.1f}h < {gap_h}h, 下次 {nxt}"
 
-def cycle(st, dry=False, search=True, force_search=False):
-    # 云/NAS 推进不受搜索周期限制, 每轮都做
-    phase_cloud(st)
-    phase_nas(st)
+def cycle(st, dry=False, search=True, force_search=False, advance=True):
+    # 云/NAS 推进不受搜索周期限制, 每轮都做 (dry 演练或仅搜索模式下不推进现有任务)
+    if advance and not dry:
+        phase_cloud(st)
+        phase_nas(st)
     if search:
         due, why = search_due(st)
-        if force_search or due:
-            reason = "强制立即执行" if force_search else why
+        if force_search or due or dry:
+            reason = "dry-run演练" if dry else ("强制立即执行" if force_search else why)
             log(f"开始搜新集与电影({reason})")
             search_new_episodes(st, dry=dry)
             search_movies(st, dry=dry)
@@ -2181,11 +2696,12 @@ def cycle(st, dry=False, search=True, force_search=False):
                 st["last_search"] = time.time()
         else:
             log(f"跳过搜新集与电影({why})")
-    # 清理 done>30天
-    now = time.time()
-    for k in [k for k, t in st["tasks"].items() if t["stage"] in ("done", "failed")
-              and now - t.get("added", 0) > 30 * 86400]:
-        st["tasks"].pop(k, None)
+    if not dry:
+        # 清理 done/failed > 30天
+        now = time.time()
+        for k in [k for k, t in st["tasks"].items() if t.get("stage") in ("done", "failed")
+                  and now - t.get("added", 0) > 30 * 86400]:
+            st["tasks"].pop(k, None)
 
 # ---------------------------------------------------------------- CLI
 def is_tv_query(t): return bool(RE_EP.search(t) or RE_SEASON.search(t))
@@ -2270,7 +2786,25 @@ def cmd_search(args):
         else:
             print("\n无可用资源")
 
+def _link_movie_wish_on_submit(aliases):
+    """手动提交电影时若命中已登记心愿单，自动关联 wish_key 并更新心愿状态为 downloading"""
+    alias_keys = {show_key(a) for a in aliases if a}
+    def _upd(wl):
+        matched_key = None
+        ch = False
+        for wk, w in wl.items():
+            if wk in alias_keys or show_key(w.get("name", "")) in alias_keys:
+                matched_key = wk
+                if w.get("status") != "downloading":
+                    w["status"] = "downloading"
+                    ch = True
+                break
+        return matched_key, ch
+    return mutate_wishes(_upd)
+
 def cmd_add(args):
+    orig_title = args.title
+    orig_key = show_key(orig_title)
     title, meta = cn2en(args.title)
     if title != args.title: print(f"(识别: {args.title} → {title})")
     args.title = title
@@ -2311,7 +2845,15 @@ def cmd_add(args):
                 return
 
         if is_tv:
-            s, e = (int(m.group(1)), int(m.group(2))) if m else (1, 1)
+            if m:
+                s, e = int(m.group(1)), int(m.group(2))
+                show_guess = re.split(r"\bS\d{1,2}\s?E\d{1,3}\b", title, flags=re.I)[0]
+                name = show_key(show_guess) or name
+            else:
+                se_exact = ep_from_name(exact_title)
+                s, e = se_exact if se_exact else (1, 1)
+                show_guess = re.split(r"\bS\d{1,2}\b", title, flags=re.I)[0]
+                name = show_key(show_guess) or name
             parent_p = [CFG["cloud_root"], name]
             nas_p = os.path.join(CFG["media_root"], name)
             sub_hint = f"{name} S{s:02d}E{e:02d}"
@@ -2341,22 +2883,32 @@ def cmd_add(args):
         task_data = {"kind": task_kind, "label": label, "cloudTaskId": str(tid),
                      "hash": ih, "nas_dir": nas_p, "sub_hint": sub_hint,
                      "added": time.time(), "stage": "cloud"}
-        if is_tv and m:
-            task_data.update({"show": name, "season": int(m.group(1)), "ep": [int(m.group(1)), int(m.group(2))], "wanted": [(int(m.group(1)), int(m.group(2)))]})
-        st["tasks"][k] = task_data
-        if ih: st["processed"].append(ih)
-        if name in st.get("waiting", {}) and isinstance(st["waiting"][name], dict):
-            st["waiting"][name].pop(f"S{s:02d}E{e:02d}", None)
-            if not st["waiting"][name]:
-                st["waiting"].pop(name, None)
-        save_state(st)
+        if is_tv:
+            task_data.update({"show": name, "season": s, "ep": [s, e], "wanted": [(s, e)]})
+        else:
+            aliases = sorted({orig_key, name} - {""})
+            wk = _link_movie_wish_on_submit(aliases)
+            task_data.update({"wish_key": wk, "movie_aliases": aliases})
+
+        def _commit_direct(cur_st):
+            cur_st["tasks"][k] = task_data
+            if ih: cur_st["processed"].append(ih)
+            if is_tv:
+                if name in cur_st.get("waiting", {}) and isinstance(cur_st["waiting"][name], dict):
+                    cur_st["waiting"][name].pop(f"S{s:02d}E{e:02d}", None)
+                    if not cur_st["waiting"][name]:
+                        cur_st["waiting"].pop(name, None)
+            else:
+                for ak in (orig_key, name):
+                    if ak: cur_st["waiting"].pop(ak, None)
+        mutate_state(_commit_direct)
         event(f"已创建指定资源云下载: {label}")
         print(f"云任务 {tid} 已创建, 之后 run/poll 会自动推进到NAS并补字幕")
         return
 
     if m:  # 单集
         s, e = int(m.group(1)), int(m.group(2))
-        show_guess = re.split(r"\bS\d{1,2}E\d{1,3}\b", title, flags=re.I)[0]
+        show_guess = re.split(r"\bS\d{1,2}\s?E\d{1,3}\b", title, flags=re.I)[0]
         name = show_key(show_guess)
         results = jackett_search(title, category=5000)
         best = None
@@ -2370,7 +2922,7 @@ def cmd_add(args):
         if not best:
             no4k_exit(results)
         cand_hash = (best.get("infohash") or extract_infohash(best.get("magnet") or "")).upper()
-        if cand_hash and any(t.get("stage") in ("cloud", "nas") and t.get("hash", "").upper() == cand_hash for t in st.get("tasks", {}).values()):
+        if cand_hash and any(t.get("stage") in ("cloud", "nas") and t.get("hash", "").upper() == cand_hash for t in state().get("tasks", {}).values()):
             print(f"⚠️ 该集资源已在下载推进中，跳过重复提交: {name} S{s:02d}E{e:02d}")
             return
         print(f"提交: {name} S{s:02d}E{e:02d} ← {best['title'][:70]}")
@@ -2378,18 +2930,20 @@ def cmd_add(args):
                                    wanted_eps={(s, e)})
         k = f"t{int(time.time()*1000)}"
         ih = extract_infohash(magnet)
-        st["tasks"][k] = {"kind": "tv", "show": name, "season": s, "ep": [s, e],
-                          "label": f"{name} S{s:02d}E{e:02d}", "cloudTaskId": str(tid),
-                          "hash": ih,
-                          "nas_dir": os.path.join(CFG["media_root"], name),
-                          "sub_hint": f"{name} S{s:02d}E{e:02d}",
-                          "added": time.time(), "stage": "cloud", "wanted": [(s, e)]}
-        if ih: st["processed"].append(ih)
-        if name in st.get("waiting", {}) and isinstance(st["waiting"][name], dict):
-            st["waiting"][name].pop(f"S{s:02d}E{e:02d}", None)
-            if not st["waiting"][name]:
-                st["waiting"].pop(name, None)
-        save_state(st)
+        task_obj = {"kind": "tv", "show": name, "season": s, "ep": [s, e],
+                    "label": f"{name} S{s:02d}E{e:02d}", "cloudTaskId": str(tid),
+                    "hash": ih, "idx": best.get("idx", ""),
+                    "nas_dir": os.path.join(CFG["media_root"], name),
+                    "sub_hint": f"{name} S{s:02d}E{e:02d}",
+                    "added": time.time(), "stage": "cloud", "wanted": [(s, e)]}
+        def _commit_ep(cur_st):
+            cur_st["tasks"][k] = task_obj
+            if ih: cur_st["processed"].append(ih)
+            if name in cur_st.get("waiting", {}) and isinstance(cur_st["waiting"][name], dict):
+                cur_st["waiting"][name].pop(f"S{s:02d}E{e:02d}", None)
+                if not cur_st["waiting"][name]:
+                    cur_st["waiting"].pop(name, None)
+        mutate_state(_commit_ep)
         event(f"已创建追剧云下载: {name} S{s:02d}E{e:02d}")
         print(f"云任务 {tid} 已创建, 之后 run/poll 会自动推进到NAS并补字幕")
     elif is_tv_query(title):
@@ -2410,20 +2964,25 @@ def cmd_add(args):
         print(f"提交电影: {name} ← {best['title'][:70]}")
         label = clean_release(best["title"])
         cand_hash = (best.get("infohash") or extract_infohash(best.get("magnet") or "")).upper()
-        if any(t.get("stage") in ("cloud", "nas") and ((cand_hash and t.get("hash", "").upper() == cand_hash) or t.get("label") == label) for t in st.get("tasks", {}).values()):
+        if any(t.get("stage") in ("cloud", "nas") and ((cand_hash and t.get("hash", "").upper() == cand_hash) or t.get("label") == label) for t in state().get("tasks", {}).values()):
             print(f"⚠️ 该电影资源已在下载推进中，跳过重复提交: {label}")
             return
         tid, magnet, vids = submit(best, label, [CFG["cloud_root"], "电影", name])
         k = f"t{int(time.time()*1000)}"
         ih = extract_infohash(magnet)
-        st["tasks"][k] = {"kind": "movie", "label": label, "cloudTaskId": str(tid),
-                          "hash": ih,
-                          "nas_dir": os.path.join(CFG["media_root"], "电影", name), "sub_hint": title[:40],
-                          "added": time.time(), "stage": "cloud"}
-        if ih: st["processed"].append(ih)
-        st["waiting"].pop(name, None)
-        st["waiting"].pop(show_key(name), None)
-        save_state(st)
+        aliases = sorted({orig_key, name} - {""})
+        wk = _link_movie_wish_on_submit(aliases)
+        task_obj = {"kind": "movie", "label": label, "cloudTaskId": str(tid),
+                    "hash": ih, "idx": best.get("idx", ""),
+                    "wish_key": wk, "movie_aliases": aliases,
+                    "nas_dir": os.path.join(CFG["media_root"], "电影", name), "sub_hint": title[:40],
+                    "added": time.time(), "stage": "cloud"}
+        def _commit_mv(cur_st):
+            cur_st["tasks"][k] = task_obj
+            if ih: cur_st["processed"].append(ih)
+            for ak in (orig_key, name, show_key(name)):
+                if ak: cur_st["waiting"].pop(ak, None)
+        mutate_state(_commit_mv)
         event(f"已创建电影云下载: {label}")
         print(f"云任务 {tid} 已创建, 之后 run/poll 会自动推进到NAS并补字幕")
 
@@ -2437,30 +2996,57 @@ def no4k_exit(results):
     sys.exit(2)
 
 def cmd_addshow(args):
-    lst = shows()
     trans, meta = cn2en(args.name)
     if trans != args.name:
         print(f"(识别: {args.name} → {trans})")
         args.name = trans
-    name = show_key(args.name)
+    # 若转换结果带 S02 等季号后缀，剥离季号作为干净剧名，并将季号作为默认起始季
+    m_s = RE_SEASON.search(args.name)
+    clean_raw_name = RE_SEASON.sub("", args.name).strip() if (m_s and not RE_EP.search(args.name)) else args.name
+    name = show_key(clean_raw_name)
     last = [1, 0]
-    if not args.last and meta and meta.get("season"):
-        last = [meta["season"], 0]
+    if not args.last:
+        if meta and meta.get("season"):
+            last = [meta["season"], 0]
+        elif m_s:
+            last = [int(m_s.group(1)), 0]
     if args.last:
         m = RE_EP.search(args.last)
-        if not m: sys.exit("--last 格式应为 SxxEyy")
-        last = [int(m.group(1)), int(m.group(2))]
-    for sh in lst:
-        if show_key(sh["name"]) == name:
-            sh.update({"last": last} if args.last else {})
-            save_shows(lst); print(f"已更新 {name} last=S{last[0]:02d}E{last[1]:02d}"); return
-    lst.append({"name": args.name, "last": last, "enabled": True, "added": datetime.now().isoformat(timespec="seconds")})
-    save_shows(lst)
-    print(f"已登记追剧: {name} (从 S{last[0]:02d}E{last[1]+1:02d} 开始追踪)")
+        if not m:
+            ms_only = RE_SEASON.search(args.last)
+            if ms_only:
+                last = [int(ms_only.group(1)), 0]
+            else:
+                sys.exit("--last 格式应为 SxxEyy (如 S02E06)")
+        else:
+            last = [int(m.group(1)), int(m.group(2))]
+
+    def _do_addshow(lst):
+        for sh in lst:
+            if show_key(sh["name"]) == name:
+                if args.last:
+                    sh["last"] = last
+                sh["enabled"] = True
+                return f"已更新 {name} last=S{sh['last'][0]:02d}E{sh['last'][1]:02d}", True
+        lst.append({"name": clean_raw_name, "last": last, "enabled": True, "added": datetime.now().isoformat(timespec="seconds")})
+        return f"已登记追剧: {name} (从 S{last[0]:02d}E{last[1]+1:02d} 开始追踪)", True
+
+    msg = mutate_shows(_do_addshow)
+    print(msg)
 
 def cmd_rmshow(args):
-    lst = [s for s in shows() if show_key(s["name"]) != show_key(args.name)]
-    save_shows(lst); print(f"已移除 {args.name}")
+    target_k = show_key(RE_SEASON.sub("", args.name).strip() or args.name)
+    def _do_rm(lst):
+        before = len(lst)
+        kept = [s for s in lst if show_key(s["name"]) != target_k and show_key(s["name"]) != show_key(args.name)]
+        lst[:] = kept
+        return len(kept) < before, len(kept) < before
+    mutate_shows(_do_rm)
+    def _clean_wt(st):
+        st.get("waiting", {}).pop(target_k, None)
+        st.get("waiting", {}).pop(show_key(args.name), None)
+    mutate_state(_clean_wt)
+    print(f"已移除 {args.name}")
 
 def cmd_shows(args):
     for s in shows():
@@ -2493,30 +3079,50 @@ def cmd_status(args):
 def cmd_run(args):
     st = state()
     force = getattr(args, "force", False)
-    cycle(st, dry=args.dry, search=not args.search_only, force_search=force)
-    save_state(st)
+    _TLS.base_snapshot = copy.deepcopy(st)
+    try:
+        cycle(st, dry=args.dry, search=True, force_search=force or args.search_only, advance=not args.search_only)
+        if not args.dry:
+            save_state(st)
+    finally:
+        _TLS.base_snapshot = None
     if args.dry: print("(dry-run: 未提交任何任务)")
+
+def cmd_poll(args):
+    st = state()
+    _TLS.base_snapshot = copy.deepcopy(st)
+    try:
+        cycle(st, dry=False, search=False, advance=True)
+        save_state(st)
+    finally:
+        _TLS.base_snapshot = None
 
 def cmd_sub(args):
     r = find_subtitle(args.file, os.path.splitext(os.path.basename(args.file))[0][:40])
     print(r)
 
 def delete_task(task_key):
-    """从 state.json 中删除任务，并尽可能取消/删除光鸭云任务与传输任务"""
-    st = state()
-    if task_key not in st.get("tasks", {}):
+    """原子从 state.json 中删除任务，并尽可能取消/删除光鸭云任务与传输任务"""
+    def _pop_task(st):
+        if task_key not in st.get("tasks", {}):
+            return None
+        t = st["tasks"].pop(task_key)
+        th = (t.get("hash") or "").upper()
+        if th and isinstance(st.get("processed"), list):
+            st["processed"] = [h for h in st["processed"] if str(h).upper() != th]
+        return t
+
+    t = mutate_state(_pop_task)
+    if t is None:
         return False, "任务不存在"
-    t = st["tasks"].pop(task_key)
-    # 尝试删除光鸭端对应的离线任务
+    # 尝试删除光鸭端对应的离线任务 (锁外执行网络 IO，避免阻塞并发状态读写)
     cid = t.get("cloudTaskId")
     if cid:
         gy_cloud_task_delete(cid)
-    # 尝试删除光鸭端的下载传输
     for n in t.get("nas", []):
         nid = n.get("nasTaskId")
         if nid:
             gy_transfer_delete(nid)
-    save_state(st)
     log(f"已手动删除任务: {task_key} ({t.get('label')})")
     return True, f"已删除任务 {t.get('label')}"
 
@@ -2530,18 +3136,30 @@ def main():
     p = sub.add_parser("shows"); p.set_defaults(fn=cmd_shows)
     p = sub.add_parser("status"); p.set_defaults(fn=cmd_status)
     p = sub.add_parser("run"); p.add_argument("--dry", action="store_true"); p.add_argument("--search-only", action="store_true"); p.add_argument("--force", action="store_true"); p.set_defaults(fn=cmd_run)
-    p = sub.add_parser("poll"); p.set_defaults(fn=lambda a: (save_state((lambda s: (cycle(s, search=False), s)[1])(state()))))
+    p = sub.add_parser("poll"); p.set_defaults(fn=cmd_poll)
     p = sub.add_parser("sub"); p.add_argument("file"); p.set_defaults(fn=cmd_sub)
     args = ap.parse_args()
     if args.cmd in ("run", "poll"):
-        lock_file = "/tmp/gy_autodl.lock" if os.path.exists("/tmp") else os.path.join(DATA, "autodl.lock")
+        lock_file = "/tmp/gy_autodl.lock" if os.path.isdir("/tmp") else os.path.join(DATA, "autodl.lock")
+        lock = None
         try:
             lock = open(lock_file, "w")
             if fcntl:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except Exception:
-            log("已有 run 在执行, 跳过"); return
-        args.fn(args)
+            if lock:
+                try: lock.close()
+                except Exception: pass
+            log("已有 run/poll 在执行, 跳过"); return
+        try:
+            args.fn(args)
+        finally:
+            if lock:
+                try:
+                    if fcntl: fcntl.flock(lock, fcntl.LOCK_UN)
+                    lock.close()
+                except Exception:
+                    pass
     else:
         args.fn(args)
 

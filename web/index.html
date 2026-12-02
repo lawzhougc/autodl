@@ -682,7 +682,7 @@ html[data-theme=light] .wish-row:hover{background:rgba(0,0,0,0.015)}
     </div>
     <div class="brand-text">
       <span class="brand-name">4kautodl</span>
-      <span class="badge-ver">v0.2.29</span>
+      <span class="badge-ver">v0.2.30</span>
     </div>
   </div>
   <div class="sub" title="影视资源自动追踪控制台">影视资源自动追踪控制台</div>
@@ -1475,9 +1475,22 @@ html[data-theme=light] .wish-row:hover{background:rgba(0,0,0,0.015)}
 
 <script>
 const $=s=>document.querySelector(s);
-function flash(msg,ok=true){const f=$('#flash');f.textContent=msg;f.className='flash '+(ok?'ok':'err');setTimeout(()=>f.className='flash',4000)}
-async function jget(u){const r=await fetch(u);const d=await r.json();if(d.error)throw d.error;return d}
-async function jpost(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});const d=await r.json();if(d.error)throw d.error;return d}
+let _flashTimer=null;
+function flash(msg,ok=true){const f=$('#flash');f.textContent=msg;f.className='flash '+(ok?'ok':'err');if(_flashTimer)clearTimeout(_flashTimer);_flashTimer=setTimeout(()=>f.className='flash',4000)}
+async function _fetchJson(u,opts={},timeoutMs=20000){
+  const ctrl=typeof AbortController!=='undefined'?new AbortController():null;
+  const tid=ctrl?setTimeout(()=>ctrl.abort(),timeoutMs):null;
+  try{
+    const r=await fetch(u,ctrl?{...opts,signal:ctrl.signal}:opts);
+    const d=await r.json();
+    if(d&&d.error)throw d.error;
+    return d;
+  }finally{
+    if(tid)clearTimeout(tid);
+  }
+}
+async function jget(u){return _fetchJson(u,{cache:'no-store'})}
+async function jpost(u,b){return _fetchJson(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})},30000)}
 function api(u,msg){return jpost(u).then(()=>{flash(msg);refresh()}).catch(e=>flash(e,false))}
 
 /* ---- 标签导航 ---- */
@@ -1570,7 +1583,10 @@ updateSplitRatioUI();
 switchLibView((()=>{try{return localStorage.getItem('autodl_lib_view')}catch(e){return null}})()||'split');
 
 /* ---- 后台守护进程与服务心跳指示灯 ---- */
+let _hbInFlight = false;
 async function updateHeartbeat(){
+  if(_hbInFlight) return;
+  _hbInFlight = true;
   try{
     const res = await jget('/api/health');
     const dot = $('#statusDot'), txt = $('#statusText'), bar = $('#daemonStatus');
@@ -1599,6 +1615,8 @@ async function updateHeartbeat(){
     if(txt) txt.textContent = '重试中';
     if(heroState) heroState.textContent = '连接中断';
     if(bar) bar.setAttribute('data-tooltip', '后台守护离线或网络重试中: ' + e);
+  }finally{
+    _hbInFlight = false;
   }
 }
 setInterval(updateHeartbeat, 15000);
@@ -2138,7 +2156,7 @@ function renderSearchResults(q, d){
           </div>
           <b class="search-item-title" title="${esc(d.best)}">${esc(d.best)}</b>
         </div>
-        <button class="mini" style="flex-shrink:0" onclick="downloadBest('${esc(q)}', event)">⬇ 立即下载推荐</button>
+        <button class="mini" style="flex-shrink:0" onclick="downloadBest('${escArg(q)}', event)">⬇ 立即下载推荐</button>
       </div>
     `;
   }
@@ -2152,8 +2170,8 @@ function renderSearchResults(q, d){
           <div class="dim" style="font-size:11.5px;color:var(--bad);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">已自动列出 ${lo1080.length} 条优质 1080p 备选，可直接降级或继续追踪</div>
         </div>
         <div style="display:flex;gap:6px;flex-shrink:0">
-          <button class="mini" style="background:var(--warn)" onclick="download1080('${esc(q)}', event)">⬇ 降级下载 1080p</button>
-          <button class="mini ghost" onclick="wishTrack4K('${esc(q)}')">⏳ 保持追踪4K</button>
+          <button class="mini" style="background:var(--warn)" onclick="download1080('${escArg(q)}', event)">⬇ 降级下载 1080p</button>
+          <button class="mini ghost" onclick="wishTrack4K('${escArg(q)}')">⏳ 保持追踪4K</button>
         </div>
       </div>
     `;
@@ -2177,7 +2195,7 @@ function renderSearchResults(q, d){
             <b class="search-item-title" title="${esc(r.title)}">${esc(r.title)}</b>
             <span class="dim" style="font-size:11.5px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${r.seeders}做种 · ${r.size_gb}GB · ${r.idx}${langs}</span>
           </div>
-          <button class="mini" style="flex-shrink:0" onclick="downloadItem('${esc(q)}','4k',${idx}, event)">⬇ 下载</button>
+          <button class="mini" style="flex-shrink:0" onclick="downloadItem('${escArg(q)}','4k',${idx}, event)">⬇ 下载</button>
         </div>
       `;
     });
@@ -2200,7 +2218,7 @@ function renderSearchResults(q, d){
             <b class="search-item-title" title="${esc(r.title)}">${esc(r.title)}</b>
             <span class="dim" style="font-size:11.5px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">1080p · ${r.seeders}做种 · ${r.size_gb}GB · ${r.idx}</span>
           </div>
-          <button class="mini ghost" style="flex-shrink:0" onclick="downloadItem('${esc(q)}','1080',${idx}, event)">⬇ 降级下载</button>
+          <button class="mini ghost" style="flex-shrink:0" onclick="downloadItem('${escArg(q)}','1080',${idx}, event)">⬇ 降级下载</button>
         </div>
       `;
     });
@@ -2278,7 +2296,8 @@ async function doSearch(){
     checkSearchStatus();
   }catch(e){box.innerHTML='<div class="dim">提交搜索失败: '+esc(e)+'</div>'}
 }
-function esc(s){return (s||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;').replace(/</g,'&lt;')}
+function esc(s){return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
+function escArg(s){return String(s??'').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/\r/g,'\\r').replace(/\n/g,'\\n').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
 const _addingTasks = new Set();
 
 async function _submitDownload(payload, label, btn){
@@ -2488,20 +2507,20 @@ async function refresh(){
       const isTV = w.kind === 'tv';
       // 默认仅保留一个高亮主动作（电影/自动优先保留「4K下载」，剧集保留「转追剧」）
       const primaryBtn = isTV
-        ? `<button type="button" class="primary-act-btn" onclick="wishToTV('${esc(w.name)}')">转追剧 📺</button>`
-        : `<button type="button" class="primary-act-btn" onclick="wishToDL('${esc(w.name)}')">4K 下载 ⬇</button>`;
+        ? `<button type="button" class="primary-act-btn" onclick="wishToTV('${escArg(w.name)}')">转追剧 📺</button>`
+        : `<button type="button" class="primary-act-btn" onclick="wishToDL('${escArg(w.name)}', event)">4K 下载 ⬇</button>`;
 
       const moreItems = [];
       if(!isTV) {
-        moreItems.push(`<a href="javascript:void(0)" onclick="wishToTV('${esc(w.name)}')">📺 转为追剧</a>`);
+        moreItems.push(`<a href="javascript:void(0)" onclick="wishToTV('${escArg(w.name)}')">📺 转为追剧</a>`);
       } else {
-        moreItems.push(`<a href="javascript:void(0)" onclick="wishToDL('${esc(w.name)}')">⬇ 4K 下载</a>`);
+        moreItems.push(`<a href="javascript:void(0)" onclick="wishToDL('${escArg(w.name)}', event)">⬇ 4K 下载</a>`);
       }
-      moreItems.push(`<a href="javascript:void(0)" onclick="wishToDL1080('${esc(w.name)}')">⬇ 降级 1080p</a>`);
-      moreItems.push(`<a href="javascript:void(0)" onclick="searchWish('${esc(w.name)}')">🔍 立即检索资源</a>`);
-      moreItems.push(`<a href="javascript:void(0)" onclick="retryWish('${esc(w.name)}')">⚡ 重新推进抓取</a>`);
+      moreItems.push(`<a href="javascript:void(0)" onclick="wishToDL1080('${escArg(w.name)}', event)">⬇ 降级 1080p</a>`);
+      moreItems.push(`<a href="javascript:void(0)" onclick="searchWish('${escArg(w.name)}')">🔍 立即检索资源</a>`);
+      moreItems.push(`<a href="javascript:void(0)" onclick="retryWish('${escArg(w.name)}')">⚡ 重新推进抓取</a>`);
       moreItems.push(`<div class="drop-divider"></div>`);
-      moreItems.push(`<a href="javascript:void(0)" class="text-bad" onclick="delWish('${esc(k)}','${esc(w.name)}')">✕ 移除心愿</a>`);
+      moreItems.push(`<a href="javascript:void(0)" class="text-bad" onclick="delWish('${escArg(k)}','${escArg(w.name)}')">✕ 移除心愿</a>`);
 
       return `<tr class="wish-row">
         <td style="padding:10px 8px;border-bottom:1px solid var(--rowline)">
@@ -2541,7 +2560,7 @@ async function refresh(){
               </div>
               <div class="dim" style="font-size:11.5px">已追至 <code>S${String(s.last[0]).padStart(2,'0')}E${String(s.last[1]).padStart(2,'0')}</code></div>
             </div>
-            <button class="mini ghost" style="color:var(--dim)" title="移除追剧" onclick="rmShow('${esc(s.name)}')">移除</button>
+            <button class="mini ghost" style="color:var(--dim)" title="移除追剧" onclick="rmShow('${escArg(s.name)}')">移除</button>
           </div>
         </td>
       </tr>
@@ -2581,7 +2600,7 @@ async function refresh(){
 
     // 运行态脉搏区 (Status Pulse) 卡片数据回填
     const todayStart = new Date().setHours(0,0,0,0)/1000;
-    const doneToday = tasks.filter(t=>t.stage==='done'&&(!t.added||t.added>=todayStart)).length;
+    const doneToday = tasks.filter(t=>t.stage==='done'&&((t.done_at||t.added||0)>=todayStart)).length;
     const pAct = $('#pulseActive'), pShows = $('#pulseShows'), pDone = $('#pulseDone');
     if(pAct) pAct.textContent = act.length;
     if(pShows) pShows.textContent = shows.length;
@@ -2705,7 +2724,7 @@ async function refresh(){
           ${progressHtml}
         </td>
         <td style="width:36px;text-align:right">
-          <button class="mini ghost" title="删除记录" onclick="delTask('${esc(t.key)}')">✕</button>
+          <button class="mini ghost" title="删除记录" onclick="delTask('${escArg(t.key)}')">✕</button>
         </td>
       </tr>`;
       }).join('');
@@ -2798,8 +2817,8 @@ async function refresh(){
               <div class="dim" style="font-size:12px;margin-top:2px;word-break:break-all">${subText}</div>
             </div>
             <div style="display:flex;align-items:center;gap:4px;flex-shrink:0">
-              <button class="mini ghost" title="立即重试提交" onclick="retryWaiting('${esc(n)}')">⚡</button>
-              <button class="mini ghost text-bad" title="从排队列表中移除" onclick="delWaiting('${esc(n)}')">✕</button>
+              <button class="mini ghost" title="立即重试提交" onclick="retryWaiting('${escArg(n)}')">⚡</button>
+              <button class="mini ghost text-bad" title="从排队列表中移除" onclick="delWaiting('${escArg(n)}')">✕</button>
             </div>
           </div>
         `);
@@ -2815,7 +2834,7 @@ async function refresh(){
                 </div>
                 <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
                   <span class="tag sub">待抓取</span>
-                  <button class="mini ghost" title="立即检索资源" onclick="searchWish('${esc(w.name)}')">🔍</button>
+                  <button class="mini ghost" title="立即检索资源" onclick="searchWish('${escArg(w.name)}')">🔍</button>
                 </div>
               </div>
             `);
@@ -2988,13 +3007,21 @@ async function refreshLog(){
   }
 }
 
-// 事件源跟随 15s 轮询自动刷新；其它源只在手动/切换时刷新
+// 事件源跟随 15s 轮询自动刷新；其它源只在手动/切换时刷新；防止慢响应导致轮询并发堆叠
 const _refresh=refresh;
+let _refreshInFlight=false;
 refresh=async function(){
-  await _refresh();
-  if($('#logSrc').value==='events'&&document.querySelector('#page-log.on')) await refreshLog();
+  if(_refreshInFlight) return;
+  _refreshInFlight=true;
+  try{
+    await _refresh();
+    if($('#logSrc').value==='events'&&document.querySelector('#page-log.on')) await refreshLog();
+  }finally{
+    _refreshInFlight=false;
+  }
 };
-refresh();setInterval(refresh,15000);
+refresh();setInterval(()=>{if(!document.hidden)refresh()},15000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){refresh();updateHeartbeat()}});
 checkSearchStatus();
 updateAutoScrollUI();
 </script>
